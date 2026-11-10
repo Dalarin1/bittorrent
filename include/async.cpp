@@ -5,6 +5,11 @@
 using namespace asio::experimental::awaitable_operators;
 using namespace std::chrono_literals;
 
+// Пир может молчать долго (особенно если он нас choke'нул): keep-alive по
+// спецификации приходит раз в ~2 минуты. Раньше тут было 3 секунды, из-за чего
+// почти любое соединение рвалось, не успев начать раздачу.
+static constexpr auto PEER_IDLE_TIMEOUT = 180s;
+
 awaitable<AsyncConn> AsyncConn::connect(asio::io_context &ctx, Peer peer) {
     AsyncConn c(ctx);
     asio::ip::tcp::endpoint ep(asio::ip::address_v4(peer.ntohl_ip()), peer.port);
@@ -312,9 +317,10 @@ awaitable<void> PeerConn2::run() {
     spdlog::info("[{}] Handshake OK", peer.str());
 
     while (!torrent_state.is_done() || !downloaded_all_what_can) {
-        auto msg_opt = co_await recv_message_timeout(3s);
+        auto msg_opt = co_await recv_message_timeout(PEER_IDLE_TIMEOUT);
         if (!msg_opt) {
-            spdlog::warn("[{}] Peer timed out", peer.str());
+            spdlog::warn("[{}] Peer idle for {}s, dropping", peer.str(),
+                         PEER_IDLE_TIMEOUT.count());
             co_return;
         }
         Message msg = std::move(*msg_opt);
