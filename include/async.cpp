@@ -347,15 +347,29 @@ awaitable<void> PeerConn2::run() {
             }
             break;
 
-        case MessageType::Have:
-            if (msg.index < bitfield.size() && !bitfield[msg.index]) {
+        case MessageType::Have: {
+            // Пир мог не прислать bitfield (у него ничего не было) -- тогда
+            // раньше Have молча игнорировался и мы никогда не узнавали о его кусках.
+            const size_t total = torrent_state.pieces.size();
+            if (bitfield.size() < total) {
+                bitfield.resize(total, false);
+                downloaded.resize(total, false);
+            }
+            if (msg.index < total && !bitfield[msg.index]) {
                 bitfield[msg.index] = true;
-                downloaded[msg.index] =
-                    torrent_state.pieces[msg.index].state != PieceStatus::State::Missing;
-                // std::lock_guard lock(torrent_state.pieces_mutex);
-                // torrent_state.piece_orderer.counts[msg.index]++;
+                const bool we_need_it =
+                    torrent_state.pieces[msg.index].state == PieceStatus::State::Missing;
+                downloaded[msg.index] = !we_need_it;
+                if (we_need_it) {
+                    downloaded_all_what_can = false;
+                    if (!am_interested) {
+                        am_interested = true;
+                        co_await send_interested();
+                    }
+                }
             }
             break;
+        }
 
         case MessageType::Bitfield:
             // убираем старый вклад если был
@@ -383,15 +397,18 @@ awaitable<void> PeerConn2::run() {
             if (bitfield == downloaded) {
                 downloaded_all_what_can = true;
                 break;
-            } else {
-                if (!peer_choking && !am_interested) {
-                    spdlog::info("[{}] Got bitfield", peer.str());
-                    co_await send_interested();
-                    co_await request_next_piece();
-                    am_interested = true;
-                }
-                break;
             }
+            spdlog::info("[{}] Got bitfield", peer.str());
+            // Заявляем интерес сразу, не дожидаясь unchoke: большинство клиентов
+            // вообще не снимают choke с тех, кто не interested.
+            if (!am_interested) {
+                am_interested = true;
+                co_await send_interested();
+            }
+            if (!peer_choking) {
+                co_await request_next_piece();
+            }
+            break;
             // {
             //     std::lock_guard lock(torrent_state.pieces_mutex);
             //     torrent_state.piece_orderer.add_bitfield(bitfield);
