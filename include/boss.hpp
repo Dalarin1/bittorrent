@@ -178,9 +178,12 @@ struct Downloader {
     awaitable<AsyncHttpConn::response> async_send_request(std::string event = "") {
         spdlog::debug("CALL async_send_request");
         // clang-format off
+        // announce-URL может уже содержать query (rutracker: "/ann?magnet" или
+        // "/ann?uk=PASSKEY") -- тогда параметры надо добавлять через '&', а не '?'
+        const char *sep = announce_path.find('?') == std::string::npos ? "?" : "&";
         std::string path =
-            announce_path + 
-            "?info_hash=" + ts.torrent.urlencoded_info_hash +
+            announce_path + sep +
+            "info_hash=" + ts.torrent.urlencoded_info_hash +
             "&peer_id=" + ts.client_id + 
             "&port=" + std::to_string(port) + 
             "&uploaded=0" +

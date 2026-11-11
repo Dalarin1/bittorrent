@@ -41,12 +41,8 @@ std::string get_url_hostname(const std::string &url) {
 }
 
 std::string get_url_path(const std::string &url) {
-    size_t scheme_end = url.find("://");
-    size_t pos = (scheme_end == std::string::npos) ? 0 : scheme_end + 3;
-    pos = url.find_first_of("/?:#", pos);
-    if (pos == std::string::npos)
-        return "/";
-    return url.substr(pos);
+    // раньше для "http://host:2710/announce" возвращалось ":2710/announce"
+    return parse_url(url).path;
 }
 
 URL parse_url(const std::string &url) {
@@ -64,9 +60,22 @@ URL parse_url(const std::string &url) {
     if (host_end == std::string::npos) {
         res.host = url.substr(pos);
         res.path = "/";
-    } else {
-        res.host = url.substr(pos, host_end - pos);
-        res.path = url.substr(host_end);
+        return res;
     }
+    res.host = url.substr(pos, host_end - pos);
+    size_t p = host_end;
+    if (url[p] == ':') { // порт: http://host:2710/announce
+        size_t port_end = url.find_first_of("/?#", p + 1);
+        res.port = url.substr(
+            p + 1, port_end == std::string::npos ? std::string::npos : port_end - (p + 1));
+        if (port_end == std::string::npos) {
+            res.path = "/";
+            return res;
+        }
+        p = port_end;
+    }
+    res.path = url.substr(p);
+    if (res.path[0] != '/') // "http://host?x=1" -> "/?x=1"
+        res.path.insert(0, "/");
     return res;
 }
