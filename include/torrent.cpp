@@ -87,6 +87,40 @@ int TorrentState::next_missing_piece(const std::vector<bool> &peer_bitfield) con
     return -1;
 }
 
+int TorrentState::claim_next_missing_piece(const std::vector<bool> &peer_bitfield,
+                                           const void *owner) {
+    // порядок блокировок везде один: pieces_mutex -> pieces[i].mut
+    std::lock_guard<std::mutex> all(pieces_mutex);
+    const size_t n = std::min(pieces.size(), peer_bitfield.size());
+    for (size_t i = 0; i < n; i++) {
+        if (!peer_bitfield[i])
+            continue;
+        std::lock_guard<std::mutex> lock(pieces[i].mut);
+        if (pieces[i].state != PieceStatus::State::Missing)
+            continue;
+        pieces[i].state = PieceStatus::State::Downloading;
+        pieces[i].owner = owner;
+        pieces[i].buffer.clear();
+        pieces[i].downloaded = 0;
+        pieces[i].last_interacted = std::chrono::steady_clock::now();
+        return (int)i;
+    }
+    return -1;
+}
+
+void TorrentState::release_piece(size_t index, const void *owner) {
+    if (index >= pieces.size())
+        return;
+    std::lock_guard<std::mutex> lock(pieces[index].mut);
+    auto &p = pieces[index];
+    if (p.state == PieceStatus::State::Downloading && p.owner == owner) {
+        p.state = PieceStatus::State::Missing;
+        p.owner = nullptr;
+        p.buffer.clear();
+        p.downloaded = 0;
+    }
+}
+
 // Оставляем старую версию для совместимости
 int TorrentState::next_missing_piece() const {
     for (size_t i = 0; i < pieces.size(); i++)
@@ -321,8 +355,9 @@ bool TorrentState::try_save(fs::path filename,
 
         if (i.state == PieceStatus::State::Downloading) {
         }
-        PieceStatus::State save_state = i.state != PieceStatus::State::Downloading
-                                            ? i.state
+        // всё, что не Done (Downloading, Verifying), после рестарта считаем Missing
+        PieceStatus::State save_state = i.state == PieceStatus::State::Done
+                                            ? PieceStatus::State::Done
                                             : PieceStatus::State::Missing;
         file.write(reinterpret_cast<const char *>(&save_state),
                    sizeof(PieceStatus::State));
@@ -453,13 +488,21 @@ uint64_t TorrentState::downloaded() const {
     return downloaded;
 }
 
+// Раньше сбрасывались ВСЕ куски в Downloading раз в 30 секунд, включая те, что
+// прямо сейчас качаются -- из-за этого куски не могли дойти до конца.
+// Теперь сбрасываем только те, по которым давно не приходило ни одного блока.
 void TorrentState::clear_downloading_pieces() {
-    std::lock_guard<std::mutex> lock(pieces_mutex);
-    spdlog::debug("Clearing downloading pieces");
+    constexpr auto STALE_AFTER = std::chrono::seconds(60);
+    std::lock_guard<std::mutex> all(pieces_mutex);
+    const auto now = std::chrono::steady_clock::now();
 
     for (auto &i : pieces) {
-        if (i.state == PieceStatus::State::Downloading) {
+        std::lock_guard<std::mutex> lock(i.mut);
+        if (i.state == PieceStatus::State::Downloading &&
+            now - i.last_interacted > STALE_AFTER) {
+            spdlog::debug("Releasing stale piece");
             i.state = PieceStatus::State::Missing;
+            i.owner = nullptr;
             i.buffer.clear();
             i.downloaded = 0;
         }

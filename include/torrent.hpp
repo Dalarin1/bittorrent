@@ -54,7 +54,11 @@ struct Torrent {
 
 struct PieceStatus {
     std::mutex mut;
-    enum class State : uint8_t { Missing, Downloading, Done } state = State::Missing;
+    // Verifying добавлен в конец, чтобы не менять числовые значения в старых .state
+    enum class State : uint8_t { Missing, Downloading, Done, Verifying } state = State::Missing;
+    // Соединение (PeerConn2*), которое сейчас качает этот кусок. Нужно, чтобы блоки
+    // от других пиров / запоздавшие блоки не мешались в чужой буфер.
+    const void *owner = nullptr;
     std::vector<uint8_t> buffer;
     uint32_t downloaded = 0;
     uint32_t total_size = 0;
@@ -156,6 +160,11 @@ struct TorrentState {
     TorrentState(const Torrent &t, fs::path dest_folder);
     int next_missing_piece() const;
     int next_missing_piece(const std::vector<bool> &peer_bitfield) const;
+    /// Атомарно находит Missing-кусок, который есть у пира, и помечает его
+    /// Downloading за `owner`. Возвращает индекс или -1.
+    int claim_next_missing_piece(const std::vector<bool> &peer_bitfield, const void *owner);
+    /// Возвращает кусок в Missing, если он всё ещё Downloading и принадлежит `owner`.
+    void release_piece(size_t index, const void *owner);
     bool is_done() const;
 
     bool preallocate_files(fs::path where);

@@ -44,6 +44,10 @@ struct PeerConn2 {
     std::vector<bool> bitfield{};
     std::vector<bool> downloaded{};
     bool downloaded_all_what_can = false;
+    int current_piece = -1; // кусок, который мы сейчас качаем у этого пира
+
+    /// Отдаёт текущий кусок обратно в Missing (при choke / обрыве соединения)
+    void release_current_piece();
 
     static awaitable<std::shared_ptr<PeerConn2>> create(asio::io_context &ioc, Peer p,
                                                         TorrentState &ts);
