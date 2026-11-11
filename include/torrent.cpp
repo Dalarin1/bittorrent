@@ -283,9 +283,23 @@ void TorrentState::init_torfiles(fs::path where) {
         for (auto &file : torrent.info.files) {
             fs::path file_path = where;
             for (auto &entry : file.path) {
+                // Пути приходят из .torrent -- не даём вылезти из папки загрузки
+                if (entry.empty() || entry == "." || entry == ".." ||
+                    entry.find_first_of("/\\") != std::string::npos ||
+                    fs::path(entry).is_absolute()) {
+                    throw std::runtime_error("unsafe path component in torrent: " + entry);
+                }
                 file_path /= entry;
             }
             fs::create_directories(file_path.parent_path());
+
+            // Файл нулевой длины: создаём пустой и НЕ кладём в torfiles. Иначе у него
+            // совпадает global_offset со следующим файлом, и std::set молча
+            // отбрасывал следующий (настоящий) файл -- его данные нигде не писались.
+            if (file.length == 0) {
+                std::ofstream(file_path, std::ios::binary | std::ios::app);
+                continue;
+            }
             // make torfile
             auto tf = std::make_unique<TorFile>();
 #ifdef USING_SFILE
@@ -319,6 +333,13 @@ void TorrentState::init_torfiles(fs::path where) {
         return;
     }
     // single-file
+    {
+        const std::string &n = torrent.info.name;
+        if (n.empty() || n == "." || n == ".." ||
+            n.find_first_of("/\\") != std::string::npos || fs::path(n).is_absolute()) {
+            throw std::runtime_error("unsafe torrent name: " + n);
+        }
+    }
     fs::path file_path = where / torrent.info.name;
     auto tf = std::make_unique<TorFile>();
 #ifdef USING_SFILE

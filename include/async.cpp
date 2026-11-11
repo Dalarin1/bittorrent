@@ -285,6 +285,7 @@ awaitable<void> PeerConn2::handle_piece(const Message &msg) {
         std::lock_guard<std::mutex> lock(torrent_state.pieces[msg.index].mut);
         auto &piece = torrent_state.pieces[msg.index];
         piece.state = PieceStatus::State::Missing;
+        piece.owner = nullptr;
         piece.downloaded = 0;
         co_return;
     }
@@ -301,12 +302,26 @@ awaitable<void> PeerConn2::handle_piece(const Message &msg) {
         size_t file_offset = global_offset - tf.global_offset;
         size_t to_write = std::min(remain, tf.size - file_offset);
 
-        spdlog::info("[{}] Writing {} bytes in {}, pos: {}", peer.str(),
-                     completed_buffer.size(), tf.path.string(), file_offset);
+        spdlog::debug("[{}] Writing {} bytes in {}, pos: {}", peer.str(), to_write,
+                      tf.path.string(), file_offset);
 #ifdef USING_SFILE
-        tf.descriptor.write(
-            reinterpret_cast<const char *>(completed_buffer.data() + buf_offset),
-            to_write, file_offset);
+        // Результат write() раньше игнорировался: при нехватке места / частичной
+        // записи кусок всё равно помечался Done и в файле оставалась дыра.
+        if (to_write > 0 &&
+            !tf.descriptor.write(
+                reinterpret_cast<const char *>(completed_buffer.data() + buf_offset),
+                to_write, file_offset)) {
+            spdlog::error("[{}] Disk write failed for piece {} ({})", peer.str(),
+                          msg.index, tf.path.string());
+            {
+                std::lock_guard<std::mutex> lock(torrent_state.pieces[msg.index].mut);
+                auto &piece = torrent_state.pieces[msg.index];
+                piece.state = PieceStatus::State::Missing;
+                piece.owner = nullptr;
+                piece.downloaded = 0;
+            }
+            throw std::runtime_error("disk write failed");
+        }
 #else
         {
             std::lock_guard<std::mutex> flock(tf.mut); // мьютекс только на этот файл
