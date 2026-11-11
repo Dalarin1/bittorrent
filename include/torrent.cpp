@@ -57,14 +57,22 @@ TorrentState::TorrentState(const Torrent &t, fs::path dest_folder = fs::current_
 
         if (!success) {
             spdlog::error("State file loading failed; Creating torrent files");
-            preallocate_files(dest_folder);
+            if (!preallocate_files(dest_folder)) {
+                throw std::runtime_error("Cannot create torrent files in " +
+                                         dest_folder.string());
+            }
         } else {
             init_torfiles(dest_folder);
             spdlog::info("State successfully loaded");
         }
     } else {
         spdlog::warn("State file not exists; Creating torrent files");
-        preallocate_files(dest_folder);
+        // Результат раньше игнорировался: при ошибке (нет прав, небезопасный путь
+        // в торренте) торрент "качался" с пустым torfiles, а данные уходили в никуда.
+        if (!preallocate_files(dest_folder)) {
+            throw std::runtime_error("Cannot create torrent files in " +
+                                     dest_folder.string());
+        }
     }
 
     spdlog::debug("TorrentState initialized: {} pieces, total {} bytes", pieces.size(),
@@ -361,79 +369,56 @@ void TorrentState::init_torfiles(fs::path where) {
 // --- try_save
 bool TorrentState::try_save(fs::path filename,
                             const std::set<Peer, PeerComparer> &peers) {
-    std::ofstream file(filename == fs::path() ? fs::path(torrent.info_hash + ".state")
-                                              : filename,
-                       std::ios::binary);
-    if (!file) {
-        spdlog::error("Cannot save Torrent State to file! Aborting");
+    (void)peers;
+    const fs::path target =
+        filename == fs::path() ? fs::path(torrent.info_hash + ".state") : filename;
+    // Пишем во временный файл и переименовываем: обрыв посреди записи больше не
+    // оставляет обрезанный .state.
+    fs::path tmp = target;
+    tmp += ".tmp";
+    {
+        std::ofstream file(tmp, std::ios::binary | std::ios::trunc);
+        if (!file) {
+            spdlog::error("Cannot save Torrent State to file! Aborting");
+            return false;
+        }
+        file.write(reinterpret_cast<const char *>(&files_built), sizeof(bool));
+        size_t pieces_count = pieces.size();
+        file.write(reinterpret_cast<const char *>(&pieces_count), sizeof(size_t));
+        for (auto &i : pieces) {
+            // Сохраняем только Done. Всё остальное (Missing, Downloading,
+            // Verifying) после рестарта -- Missing, частичные буферы не пишем.
+            // Раньше для Downloading писался размер буфера без самих данных, и
+            // try_load читал дальше мусор, сдвигая все следующие записи.
+            const bool done = i.state == PieceStatus::State::Done;
+            PieceStatus::State save_state =
+                done ? PieceStatus::State::Done : PieceStatus::State::Missing;
+            size_t size = 0;
+            uint32_t downloaded_bytes = done ? i.downloaded : 0;
+            file.write(reinterpret_cast<const char *>(&save_state),
+                       sizeof(PieceStatus::State));
+            file.write(reinterpret_cast<const char *>(&size), sizeof(size_t));
+            file.write(reinterpret_cast<const char *>(&downloaded_bytes), sizeof(uint32_t));
+            file.write(reinterpret_cast<const char *>(&i.total_size), sizeof(uint32_t));
+        }
+        file.flush();
+        if (!file) {
+            spdlog::error("Failed to write state file {}", tmp.string());
+            return false;
+        }
+    }
+    std::error_code ec;
+    fs::rename(tmp, target, ec);
+    if (ec) {
+        spdlog::error("Failed to replace state file: {}", ec.message());
         return false;
     }
-    file.write(reinterpret_cast<const char *>(&files_built), sizeof(bool));
-    // file.write(client_id.data(), client_id.size());
-    size_t pieces_count = pieces.size();
-    file.write(reinterpret_cast<const char *>(&pieces_count), sizeof(size_t));
-    for (auto &i : pieces) {
-
-        if (i.state == PieceStatus::State::Downloading) {
-        }
-        // всё, что не Done (Downloading, Verifying), после рестарта считаем Missing
-        PieceStatus::State save_state = i.state == PieceStatus::State::Done
-                                            ? PieceStatus::State::Done
-                                            : PieceStatus::State::Missing;
-        file.write(reinterpret_cast<const char *>(&save_state),
-                   sizeof(PieceStatus::State));
-        size_t size = i.buffer.size();
-        file.write(reinterpret_cast<const char *>(&size), sizeof(size_t));
-        if (size > 0 && save_state != PieceStatus::State::Missing) {
-            file.write(reinterpret_cast<const char *>(i.buffer.data()), size);
-        }
-        file.write(reinterpret_cast<const char *>(&i.downloaded), sizeof(uint32_t));
-        file.write(reinterpret_cast<const char *>(&i.total_size), sizeof(uint32_t));
-    }
-    // size_t peer_count = peers.size();
-    // file.write(reinterpret_cast<const char *>(&peer_count), sizeof(size_t));
-    // for(const auto& peer : peers){
-    //     file.write(reinterpret_cast<const char *>(peer.ip), 4 * sizeof(uint8_t));
-    //     file.write(reinterpret_cast<const char *>(peer.port), sizeof(uint16_t));
-    // }
     return true;
 }
 
 bool TorrentState::try_load(fs::path filepath, std::set<Peer, PeerComparer> &peers) {
-    std::ifstream file(filepath, std::ios::binary);
-    if (!file) {
-        spdlog::error("Cannot open file {}", filepath.string());
-        return false;
-    }
-    file.read(reinterpret_cast<char *>(&files_built), sizeof(bool));
-    size_t pieces_count;
-    file.read(reinterpret_cast<char *>(&pieces_count), sizeof(size_t));
-    pieces.resize(pieces_count);
-    for (size_t i = 0; i < pieces_count; i++) {
-        file.read(reinterpret_cast<char *>(&pieces[i].state), sizeof(PieceStatus::State));
-        size_t size;
-        file.read(reinterpret_cast<char *>(&size), sizeof(size_t));
-        if (size > 0) {
-            pieces[i].buffer.resize(size);
-            file.read(reinterpret_cast<char *>(pieces[i].buffer.data()), size);
-        }
-        file.read(reinterpret_cast<char *>(&pieces[i].downloaded), sizeof(uint32_t));
-        file.read(reinterpret_cast<char *>(&pieces[i].total_size), sizeof(uint32_t));
-    }
-    // size_t peer_count;
-    // file.read(reinterpret_cast<char*>(&peer_count), sizeof(size_t));
-    // for(size_t i = 0; i < peer_count; i++){
-    //     uint8_t ip[4];
-    //     uint16_t port;
-
-    //     file.read(reinterpret_cast<char*>(&ip), 4 * sizeof(uint8_t));
-    //     file.read(reinterpret_cast<char*>(&port), sizeof(uint16_t));
-
-    //     peers.emplace(
-    //         Peer(ip, port)
-    //     );
-    // }
-    return true;
+    (void)peers;
+    return try_load(std::move(filepath));
 }
 
 bool TorrentState::try_load(fs::path filepath) {
@@ -442,20 +427,50 @@ bool TorrentState::try_load(fs::path filepath) {
         spdlog::error("Cannot open file {}", filepath.string());
         return false;
     }
-    file.read(reinterpret_cast<char *>(&files_built), sizeof(bool));
-    size_t pieces_count;
+    bool built = false;
+    size_t pieces_count = 0;
+    file.read(reinterpret_cast<char *>(&built), sizeof(bool));
     file.read(reinterpret_cast<char *>(&pieces_count), sizeof(size_t));
-    pieces.resize(pieces_count);
+    // Раньше размер и содержимое никак не проверялись: состояние от другого
+    // торрента / битый файл давали произвольный pieces.resize() и мусорные куски.
+    if (!file || pieces_count != pieces.size()) {
+        spdlog::error("State file does not match this torrent ({} pieces vs {})",
+                      pieces_count, pieces.size());
+        return false;
+    }
+
+    // Сначала читаем и проверяем всё, и только потом применяем.
+    std::vector<bool> done(pieces_count, false);
     for (size_t i = 0; i < pieces_count; i++) {
-        file.read(reinterpret_cast<char *>(&pieces[i].state), sizeof(PieceStatus::State));
-        size_t size;
+        PieceStatus::State st;
+        size_t size = 0;
+        uint32_t downloaded_bytes = 0, total = 0;
+        file.read(reinterpret_cast<char *>(&st), sizeof(PieceStatus::State));
         file.read(reinterpret_cast<char *>(&size), sizeof(size_t));
-        if (size > 0) {
-            pieces[i].buffer.resize(size);
-            file.read(reinterpret_cast<char *>(pieces[i].buffer.data()), size);
+        // старые файлы могли хранить данные куска -- пропускаем
+        if (size > pieces[i].total_size) {
+            spdlog::error("State file is corrupted (piece {})", i);
+            return false;
         }
-        file.read(reinterpret_cast<char *>(&pieces[i].downloaded), sizeof(uint32_t));
-        file.read(reinterpret_cast<char *>(&pieces[i].total_size), sizeof(uint32_t));
+        if (size > 0) {
+            file.seekg(static_cast<std::streamoff>(size), std::ios::cur);
+        }
+        file.read(reinterpret_cast<char *>(&downloaded_bytes), sizeof(uint32_t));
+        file.read(reinterpret_cast<char *>(&total), sizeof(uint32_t));
+        if (!file || static_cast<uint8_t>(st) > static_cast<uint8_t>(PieceStatus::State::Verifying)) {
+            spdlog::error("State file is corrupted (piece {})", i);
+            return false;
+        }
+        done[i] = st == PieceStatus::State::Done && total == pieces[i].total_size &&
+                  downloaded_bytes == pieces[i].total_size;
+    }
+
+    files_built = built;
+    for (size_t i = 0; i < pieces_count; i++) {
+        pieces[i].buffer.clear();
+        pieces[i].owner = nullptr;
+        pieces[i].state = done[i] ? PieceStatus::State::Done : PieceStatus::State::Missing;
+        pieces[i].downloaded = done[i] ? pieces[i].total_size : 0;
     }
     return true;
 }
