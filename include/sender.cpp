@@ -186,12 +186,22 @@ awaitable<void> SeedConn::run() {
 }
 
 awaitable<void> SeedConn::handle_request(const Message &msg) {
-    if (torrent_state->pieces[msg.index].state != PieceStatus::State::Done) {
+    // Все три поля приходят от удалённого пира -- проверяем, иначе выход за
+    // границы вектора (чтение чужой памяти) или аллокация произвольного размера.
+    if (msg.index >= torrent_state->pieces.size() ||
+        torrent_state->pieces[msg.index].state != PieceStatus::State::Done ||
+        msg.length == 0 || msg.length > 128 * 1024 ||
+        static_cast<uint64_t>(msg.begin) + msg.length >
+            torrent_state->pieces[msg.index].total_size) {
         conn.sock.close();
         co_return;
     }
 
     std::vector<uint8_t> block = torrent_state->get_piece_by_index(msg.index);
+    if (block.size() < static_cast<uint64_t>(msg.begin) + msg.length) {
+        conn.sock.close();
+        co_return;
+    }
     // begin и length из запроса — пир просит конкретный блок внутри куска
     uint32_t begin = msg.begin;
     uint32_t length = msg.length;

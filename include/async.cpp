@@ -14,6 +14,9 @@ static constexpr auto PEER_IDLE_TIMEOUT = 180s;
 // (системный таймаут connect: ~2 мин на Linux, ~21 с на Windows).
 static constexpr auto CONNECT_TIMEOUT = 10s;
 static constexpr auto HANDSHAKE_TIMEOUT = 15s;
+// Верхняя граница длины сообщения от пира. Раньше длина не проверялась вообще:
+// пир мог прислать 0xFFFFFFFF и заставить нас выделить 4 ГБ.
+static constexpr uint32_t MAX_PEER_MESSAGE = 4 * 1024 * 1024;
 
 awaitable<AsyncConn> AsyncConn::connect(asio::io_context &ctx, Peer peer) {
     AsyncConn c(ctx);
@@ -115,6 +118,10 @@ awaitable<Message> PeerConn2::recv_message() {
     Message msg;
     msg.length = len;
 
+    if (len > MAX_PEER_MESSAGE) {
+        throw std::runtime_error("peer message too large: " + std::to_string(len));
+    }
+
     if (len == 0) {
         msg.type = MessageType::KeepAlive;
         co_return msg;
@@ -126,11 +133,17 @@ awaitable<Message> PeerConn2::recv_message() {
 
     if (msg.type == MessageType::Choke || msg.type == MessageType::Unchoke ||
         msg.type == MessageType::Interested || msg.type == MessageType::Not_Interested) {
+        if (len != 1) {
+            throw std::runtime_error("malformed choke/interested message");
+        }
         spdlog::debug("[{}] Recv id={}", peer.str(), (int)msg.type);
         co_return msg;
     }
 
     if (msg.type == MessageType::Have) {
+        if (len != 5) {
+            throw std::runtime_error("malformed have message");
+        }
         uint32_t b;
         co_await conn.recv_into(&b, 4);
         msg.index = ntohl(b);
@@ -146,6 +159,9 @@ awaitable<Message> PeerConn2::recv_message() {
     }
 
     if (msg.type == MessageType::Piece) {
+        if (len < 9) { // иначе len - 9 уходит в ~4 миллиарда
+            throw std::runtime_error("malformed piece message");
+        }
         uint32_t idx, beg;
         co_await conn.recv_into(&idx, 4);
         co_await conn.recv_into(&beg, 4);
@@ -371,7 +387,6 @@ awaitable<void> PeerConn2::run() {
             co_return;
         }
         Message msg = std::move(*msg_opt);
-        size_t __idx = 0;
         switch (msg.type) {
         case MessageType::KeepAlive:
             co_await send_keep_alive();
@@ -423,28 +438,24 @@ awaitable<void> PeerConn2::run() {
             break;
         }
 
-        case MessageType::Bitfield:
-            // убираем старый вклад если был
-            if (!bitfield.empty()) {
-                std::lock_guard lock(torrent_state.pieces[msg.index].mut);
-                torrent_state.piece_orderer.remove_bitfield(bitfield);
+        case MessageType::Bitfield: {
+            const size_t total = torrent_state.pieces.size();
+            // Длина bitfield обязана быть ровно ceil(pieces/8). Раньше слишком
+            // длинный bitfield приводил к чтению pieces[] за границей массива.
+            if (msg.data.size() != (total + 7) / 8) {
+                spdlog::warn("[{}] Bad bitfield length {} (expected {}), dropping peer",
+                             peer.str(), msg.data.size(), (total + 7) / 8);
+                co_return;
             }
-            // парсим новый
             bitfield.clear();
-            bitfield.reserve(msg.data.size() * 8);
-            downloaded.reserve(msg.data.size() * 8);
-
-            for (size_t i = 0; i < msg.data.size(); i++) {
-                for (int bit = 7; bit >= 0; bit--) {
-                    bitfield.push_back((msg.data[i] >> bit) & 1);
-                    downloaded.push_back(((msg.data[i] >> bit) & 1) &&
-                                         (torrent_state.pieces[__idx].state !=
-                                          PieceStatus::State::Missing));
-                    __idx++;
-                    if (__idx >= torrent_state.pieces.size()) {
-                        break;
-                    }
-                }
+            downloaded.clear(); // раньше при повторном bitfield копилось старое
+            bitfield.reserve(total);
+            downloaded.reserve(total);
+            for (size_t i = 0; i < total; i++) {
+                const bool has = (msg.data[i / 8] >> (7 - i % 8)) & 1;
+                bitfield.push_back(has);
+                downloaded.push_back(has && torrent_state.pieces[i].state !=
+                                                PieceStatus::State::Missing);
             }
             if (bitfield == downloaded) {
                 downloaded_all_what_can = true;
@@ -461,10 +472,7 @@ awaitable<void> PeerConn2::run() {
                 co_await request_next_piece();
             }
             break;
-            // {
-            //     std::lock_guard lock(torrent_state.pieces_mutex);
-            //     torrent_state.piece_orderer.add_bitfield(bitfield);
-            // }
+        }
 
         case MessageType::Piece: {
             if (msg.index >= torrent_state.pieces.size()) {
