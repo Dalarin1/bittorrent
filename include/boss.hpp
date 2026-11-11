@@ -10,7 +10,11 @@
 #include "async.hpp"
 #include "defer.hpp"
 
-#define THREAD_COUNT 4
+// Один рабочий поток. При нескольких потоках ctx.run() без strand'ов все
+// std::set / std::list / состояния кусков (connected_peers, peer_list, peer_handles,
+// pieces[i].state, DHT-таблица...) читались и менялись одновременно без защиты.
+// Узкое место здесь сеть, а не CPU, так что выигрыша от потоков почти нет.
+#define THREAD_COUNT 1
 
 struct PeerHandle {
     Peer peer;
