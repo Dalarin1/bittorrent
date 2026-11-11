@@ -4,6 +4,7 @@
 #include <sstream>
 #include <thread>
 #include <list>
+#include <map>
 #include <chrono>
 #include "torrent.hpp"
 #include "async.hpp"
@@ -14,6 +15,8 @@
 struct PeerHandle {
     Peer peer;
     asio::cancellation_signal cancel;
+    bool finished = false; // корутина пира завершилась
+    std::chrono::steady_clock::time_point finished_at{};
 };
 
 struct Downloader {
@@ -25,7 +28,10 @@ struct Downloader {
     std::set<Peer, PeerComparer> peer_list;
     std::set<Peer, PeerComparer> connected_peers;
     std::list<PeerHandle> peer_handles;
-    std::set<Peer, PeerComparer> bad_peers; // пиры, у которых больше нечего качать
+    std::set<Peer, PeerComparer> bad_peers; // (больше не используется, см. retry_after)
+    // когда можно снова пробовать подключиться к пиру (после обрыва / отказа)
+    std::map<Peer, std::chrono::steady_clock::time_point, PeerComparer> retry_after;
+    static constexpr size_t MAX_CONNECTIONS = 50;
     std::string client_id = "-BT7105-123456789101";
     uint16_t port = 6888;
     int interval = 30;
@@ -218,26 +224,44 @@ struct Downloader {
         }
     }
     void spawn_new_peers() {
+        using namespace std::chrono_literals;
         spdlog::debug("Spawning new peers");
+        const auto now = std::chrono::steady_clock::now();
+
+        // Чистим хендлы давно завершившихся корутин (с запасом по времени, чтобы
+        // не удалить cancellation_signal, пока asio ещё может с ним работать).
+        peer_handles.remove_if([&](const PeerHandle &h) {
+            return h.finished && now - h.finished_at > 5s;
+        });
+
         for (auto peer : peer_list) {
+            if (connected_peers.size() >= MAX_CONNECTIONS) {
+                break;
+            }
             if (connected_peers.count(peer)) {
                 continue;
             }
-            if (bad_peers.contains(peer)) {
-                continue;
+            auto retry = retry_after.find(peer);
+            if (retry != retry_after.end() && retry->second > now) {
+                continue; // недавно обрывался -- даём ему отдохнуть
             }
             connected_peers.emplace(peer);
             auto& handle = peer_handles.emplace_back(peer);
             asio::co_spawn(
                 ctx,
                 [this, peer, &handle]() -> awaitable<void> {
+                    // сколько ждать до следующей попытки подключения к этому пиру
+                    auto delay = 30s;
                     try {
                         auto pc = co_await PeerConn2::create(ctx, peer, ts);
                         co_await pc->run();
                         if (pc->downloaded_all_what_can) {
-                            bad_peers.emplace(peer);
+                            delay = 120s; // у него сейчас нечего взять
                         }
                     } catch (const asio::system_error &e) {
+                        if (e.code() == asio::error::operation_aborted) {
+                            delay = 2s; // нас отменили (reconnect_peers) -- можно быстро
+                        }
                         spdlog::warn("[{}] asio error: {} ({})", peer.str(), e.what(),
                                      e.code().message());
                     } catch (const std::exception &e) {
@@ -246,15 +270,25 @@ struct Downloader {
                         spdlog::warn("[{}] unknown exception", peer.str());
                     }
                     spdlog::debug("[{}] coroutine exited", peer.str());
+                    // Освобождаем слот: раньше пир оставался в connected_peers
+                    // навсегда и больше никогда не переподключался.
+                    const auto t = std::chrono::steady_clock::now();
+                    connected_peers.erase(peer);
+                    retry_after[peer] = t + delay;
+                    handle.finished_at = t;
+                    handle.finished = true;
                 },
                 asio::bind_cancellation_slot(handle.cancel.slot(), asio::detached));
         }
     }
     void reconnect_peers() {
-        for (auto &h : peer_handles)
-            h.cancel.emit(asio::cancellation_type::terminal);
-        peer_handles.clear();
-        connected_peers.clear();
+        // Только отменяем. Раньше тут были peer_handles.clear() (уничтожал signal,
+        // пока корутина ещё держала его slot) и connected_peers.clear() (давал
+        // запустить дубликаты). Каждая корутина сама освободит свой слот при выходе.
+        for (auto &h : peer_handles) {
+            if (!h.finished)
+                h.cancel.emit(asio::cancellation_type::terminal);
+        }
         spdlog::info("[{}] Reconnecting to peers", ts.torrent.info_hash);
     }
 };
