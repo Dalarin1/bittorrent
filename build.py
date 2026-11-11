@@ -41,8 +41,9 @@ flags = [
     "-Wall",
     "-Wextra",
     "-g",
-    "-L lib",
-    "-DSPDLOG_COMPILED_LIB",
+    # "-L lib",
+    # "-DSPDLOG_COMPILED_LIB",
+    "-lspdlog",
 ]
 
 command = f"{compiler} {' '.join(cpp_files)} {inludes} {' '.join(libraries)} {' '.join(flags)} -o {executable}"
