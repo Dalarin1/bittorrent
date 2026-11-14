@@ -476,40 +476,68 @@ bool TorrentState::try_load(fs::path filepath) {
 }
 
 // --- get_piece_by_index
-std::vector<uint8_t> TorrentState::get_piece_by_index(size_t index) const {
-    uint64_t piece_global_offset = index * torrent.info.piece_length;
-    uint64_t remain = pieces[index].total_size;
-    std::vector<uint8_t> buffer(remain);
-    uint64_t buff_offset = 0;
-
-    // найти первый файл, с оффсетом <= оффсета куска
-    auto it = torfiles.lower_bound(piece_global_offset);
-    if (it != torfiles.begin()) {
-        --it;
-    }
-
-    while (remain > 0 && it != torfiles.end()) {
+bool TorrentState::read_range(uint64_t offset, uint8_t *out, size_t len) const {
+    // первый файл с global_offset > offset, нам нужен предыдущий
+    auto it = torfiles.upper_bound(offset);
+    if (it == torfiles.begin())
+        return false;
+    --it;
+    while (len > 0) {
+        if (it == torfiles.end())
+            return false;
         TorFile &tf = **it;
-        size_t file_offset = piece_global_offset - tf.global_offset;
-        size_t to_read = std::min(remain, (uint64_t)(tf.size - file_offset));
-
-#ifdef USING_SFILE
-        tf.descriptor.read(reinterpret_cast<char *>(buffer.data() + buff_offset), to_read,
-                           file_offset);
-#else
-        {
-            std::lock_guard<std::mutex> lock(tf.mut);
-            tf.descriptor.seekp(file_offset, std::ios::beg);
-            tf.descriptor.read(reinterpret_cast<char *>(buffer.data() + buff_offset),
-                               to_read);
-        }
-#endif
-
-        remain -= to_read;
-        buff_offset += to_read;
-        piece_global_offset += to_read;
-        it++;
+        if (offset < tf.global_offset || offset >= tf.global_offset + tf.size)
+            return false; // дыра в раскладке (не должно быть)
+        const uint64_t file_off = offset - tf.global_offset;
+        const size_t n = static_cast<size_t>(std::min<uint64_t>(len, tf.size - file_off));
+        if (!tf.descriptor.read(reinterpret_cast<char *>(out), n, file_off))
+            return false;
+        offset += n;
+        out += n;
+        len -= n;
+        ++it;
     }
+    return true;
+}
+
+bool TorrentState::write_range(uint64_t offset, const uint8_t *data, size_t len) {
+    auto it = torfiles.upper_bound(offset);
+    if (it == torfiles.begin())
+        return false;
+    --it;
+    while (len > 0) {
+        if (it == torfiles.end())
+            return false;
+        TorFile &tf = **it;
+        if (offset < tf.global_offset || offset >= tf.global_offset + tf.size)
+            return false;
+        const uint64_t file_off = offset - tf.global_offset;
+        const size_t n = static_cast<size_t>(std::min<uint64_t>(len, tf.size - file_off));
+        if (!tf.descriptor.write(reinterpret_cast<const char *>(data), n, file_off))
+            return false;
+        offset += n;
+        data += n;
+        len -= n;
+        ++it;
+    }
+    return true;
+}
+
+bool TorrentState::read_block(size_t piece_index, uint32_t begin, uint32_t length,
+                              std::vector<uint8_t> &out) const {
+    if (piece_index >= pieces.size())
+        return false;
+    if (static_cast<uint64_t>(begin) + length > pieces[piece_index].total_size)
+        return false;
+    out.resize(length);
+    const uint64_t off =
+        static_cast<uint64_t>(piece_index) * torrent.info.piece_length + begin;
+    return read_range(off, out.data(), length);
+}
+
+std::vector<uint8_t> TorrentState::get_piece_by_index(size_t index) const {
+    std::vector<uint8_t> buffer;
+    read_block(index, 0, pieces[index].total_size, buffer);
     return buffer;
 }
 

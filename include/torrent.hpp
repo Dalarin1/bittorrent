@@ -1,6 +1,7 @@
 #ifndef INCLUDE_TORRENT_HPP_
 #define INCLUDE_TORRENT_HPP_
 #include <array>
+#include <atomic>
 #include <algorithm>
 #include <iomanip>
 #include <iostream>
@@ -174,6 +175,19 @@ struct TorrentState {
     bool try_load(fs::path file);
     // отдача
     std::vector<uint8_t> get_piece_by_index(size_t index) const;
+
+    /// Читает/пишет произвольный диапазон торрента (в глобальных смещениях), даже
+    /// если он пересекает границы файлов. Единственное место, где обходятся файлы.
+    /// Возвращают false при ошибке ввода-вывода или дыре в раскладке файлов.
+    bool read_range(uint64_t offset, uint8_t *out, size_t len) const;
+    bool write_range(uint64_t offset, const uint8_t *data, size_t len);
+    /// Блок внутри куска (для ответа на Request). false если вышли за границы.
+    bool read_block(size_t piece_index, uint32_t begin, uint32_t length,
+                    std::vector<uint8_t> &out) const;
+
+    // Счётчики для трекера и (потом) для UI
+    std::atomic<uint64_t> uploaded_bytes{0}; // отдано пирам (payload)
+    std::atomic<uint64_t> received_bytes{0}; // получено от пиров (payload, включая брак)
     void clear_downloading_pieces();
     uint64_t downloaded() const;
 
