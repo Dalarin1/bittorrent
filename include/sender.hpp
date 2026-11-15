@@ -1,47 +1,30 @@
 #ifndef INCLUDE_SENDER_HPP_
 #define INCLUDE_SENDER_HPP_
-
-#include <coroutine>
+#include <functional>
 #include "async.hpp"
 
-struct SeedConn {
-    Peer peer;
-    AsyncConn conn;
-    TorrentState *torrent_state = nullptr;
-    // std::chrono::steady_clock::time_point last_keep_alive;
+/// Принимает входящие соединения. Читает handshake пира, по info_hash находит
+/// торрент и передаёт сокет рою (Downloader) этого торрента -- дальше им занимается
+/// обычный PeerConn (тот же, что и для исходящих). Больше Listener ничего не делает.
+/// (Раньше здесь были SeedServer + SeedConn: отдельный класс соединения только для
+/// отдачи, с дублированным handshake/разбором сообщений.)
+struct Listener {
+    /// Вызывается после успешного handshake. Должен вернуть true, если торрент
+    /// найден и сокет принят; иначе соединение будет закрыто.
+    using Dispatcher =
+        std::function<bool(const std::array<uint8_t, 20> &, tcp::socket &&, Peer)>;
 
-    bool handshook = false;
-
-    bool am_choking = true;
-    bool am_interested = false;
-    bool peer_choking = true;
-    bool peer_interested = false;
-
-    static awaitable<std::shared_ptr<SeedConn>> create(asio::io_context &ctx, Peer p) ;
-
-    awaitable<bool> do_handshake();
-    awaitable<Message> recv_message() ;
-    awaitable<void> send_keep_alive();
-
-    awaitable<void> send_bitfield();
-
-    awaitable<void> send_have(uint32_t index) ;
-
-    awaitable<void> send_unchoke();
-    awaitable<void> run();
-
-    awaitable<void> handle_request(const Message &msg);
-    
-};
-
-struct SeedServer {
-    asio::io_context &ioc;
+    asio::io_context &ctx;
     tcp::acceptor acceptor;
-    
-    SeedServer(asio::io_context &ioc, uint16_t port)
-        : ioc(ioc), acceptor(ioc, tcp::endpoint(tcp::v4(), port)) {}
+    Dispatcher dispatch;
+    bool listening = false;
+    size_t pending = 0; // соединения, у которых handshake ещё не получен
 
+    Listener(asio::io_context &ioc, uint16_t port, Dispatcher d);
     awaitable<void> run();
+
+  private:
+    awaitable<void> handle(tcp::socket sock);
 };
 
 #endif // INCLUDE_SENDER_HPP_

@@ -23,6 +23,9 @@ int main(int argc, char **argv) {
         if (arg == "-d") {
             spdlog::set_level(spdlog::level::debug);
         }
+        if (arg == "--no-seed") { // выйти сразу после скачивания
+            app.seed = false;
+        }
         if (arg == "-t" || arg == "--torrent") {
             if (i + 1 >= argc) {
                 throw std::runtime_error("GDE TORRENT SUKA");

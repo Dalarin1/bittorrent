@@ -1,7 +1,10 @@
 #ifndef INCLUDE_ASYNC_HPP_
 #define INCLUDE_ASYNC_HPP_
 #include <coroutine>
+#include <deque>
+#include <functional>
 #include "torrent.hpp"
+#include "wire.hpp"
 #include "asio.hpp"
 
 using tcp = asio::ip::tcp;
@@ -26,17 +29,43 @@ struct AsyncConn {
     explicit AsyncConn(asio::any_io_executor ex) : sock(ex) {}
 };
 
-/// @brief Соединение с пиром, в основном загружает, но если  пир попросит, может и
-/// отдавать
-struct PeerConn2 {
+/// Прочитать ОДНО сообщение пира. Единый разбор для входящих и исходящих
+/// соединений (раньше он был написан дважды: в PeerConn2 и в SeedConn).
+/// Бросает исключение на кривом формате / слишком длинном сообщении.
+awaitable<Message> read_wire_message(AsyncConn &conn, const std::string &tag);
+
+struct PeerConn;
+
+/// Колбэки, через которые соединение сообщает рою (Downloader) о событиях.
+/// Так PeerConn не знает про рой, а рой знает про все свои соединения:
+/// он рассылает Have и решает, кого unchoke'ить.
+struct PeerHooks {
+    std::function<void(PeerConn &)> on_open;      // handshake прошёл
+    std::function<void(PeerConn &)> on_close;     // соединение закрылось (после on_open)
+    std::function<void(PeerConn &)> on_interest;  // peer_interested изменился
+    std::function<void(PeerConn &, uint32_t)> on_piece_done; // кусок скачан и проверен
+};
+
+/// Одно соединение с пиром. Одинаково работает для исходящих (мы подключились) и
+/// входящих (подключились к нам): качает то, что нам нужно, и отдаёт то, что просят.
+/// Различается только порядок handshake.
+///
+/// Чтение и запись разведены: читает reader(), а всё исходящее идёт через очередь
+/// (enqueue) и пишет её единственный писатель writer(). Поэтому из любого места
+/// (ответ на Request, Have от роя, запросы блоков) можно безопасно вызвать
+/// enqueue() -- байты разных сообщений не перемешаются в сокете.
+/// ВАЖНО: корутины соединения предполагают один рабочий поток io_context.
+struct PeerConn {
     Peer peer;
     AsyncConn conn;
     TorrentState &torrent_state;
-    // time_t last_keep_alive;
+    bool incoming; // true -- handshake пира уже прочитан Listener'ом
+    PeerHooks hooks;
 
     bool handshook = false;
+    bool opened = false; // on_open был вызван
 
-    bool am_choking = true;
+    bool am_choking = true; // мы choke'аем пира (не отдаём ему)
     bool am_interested = false;
     bool peer_choking = true;
     bool peer_interested = false;
@@ -45,30 +74,68 @@ struct PeerConn2 {
     std::vector<bool> downloaded{};
     bool downloaded_all_what_can = false;
     int current_piece = -1; // кусок, который мы сейчас качаем у этого пира
+    bool nothing_to_do = false; // закрыли, потому что друг другу не нужны
 
-    /// Отдаёт текущий кусок обратно в Missing (при choke / обрыве соединения)
-    void release_current_piece();
+    // статистика (для choker'а и UI)
+    uint64_t uploaded_to_peer = 0;
+    uint64_t downloaded_from_peer = 0;
+    uint64_t up_mark = 0, down_mark = 0; // снимок на прошлом раунде choker'а
+    std::chrono::steady_clock::time_point opened_at{};
+    std::chrono::steady_clock::time_point last_write{};
 
-    static awaitable<std::shared_ptr<PeerConn2>> create(asio::io_context &ioc, Peer p,
-                                                        TorrentState &ts);
-    awaitable<bool> do_handshake();
-    awaitable<Message> recv_message();
-    awaitable<std::optional<Message>> recv_message_timeout(std::chrono::seconds timeout);
-    awaitable<void> send_interested();
-    awaitable<void> send_not_interested();
-    awaitable<void> send_keep_alive();
-    awaitable<void> send_request(uint32_t index, uint32_t begin, uint32_t length);
-    awaitable<void> send_bitfield();
-    awaitable<void> send_have(uint32_t index);
-    awaitable<void> send_unchoke();
+    // очередь исходящих сообщений
+    struct Out {
+        std::string data;
+        bool is_piece = false; // ответ на Request: его можно отменить (Cancel/choke)
+        uint32_t index = 0, begin = 0, length = 0;
+    };
+    std::deque<Out> out_queue;
+    size_t out_queue_bytes = 0;
+    asio::steady_timer out_signal; // будит писателя, когда в очереди что-то появилось
 
-    /// @brief Загружает байты из сообщения в буфер куска.
-    /// @brief Если кусок скачан полностью, проверяет sha1 и записывает в файлы.
-    /// @brief Так же помечает соотв. piece в TorrentState как Done
-    /// @param msg Распаршенное сообщение от пира
-    awaitable<void> handle_piece(const Message &msg);
+    PeerConn(Peer p, AsyncConn c, TorrentState &ts, bool is_incoming, PeerHooks h)
+        : peer(p), conn(std::move(c)), torrent_state(ts), incoming(is_incoming),
+          hooks(std::move(h)), out_signal(conn.sock.get_executor()) {}
+    PeerConn(const PeerConn &) = delete;
+    PeerConn &operator=(const PeerConn &) = delete;
+
+    /// Исходящее: подключиться к пиру
+    static awaitable<std::shared_ptr<PeerConn>> connect(asio::io_context &ioc, Peer p,
+                                                        TorrentState &ts, PeerHooks hooks);
+    /// Входящее: принять уже подключённый сокет (handshake пира прочитан)
+    static std::shared_ptr<PeerConn> accepted(tcp::socket sock, Peer p, TorrentState &ts,
+                                              PeerHooks hooks);
+
+    /// Основной цикл. Возвращается / бросает исключение, когда соединение закончилось.
     awaitable<void> run();
-    awaitable<bool> request_next_piece();
+
+    // --- отправка (всё через очередь) ---
+    void enqueue(std::string data);
+    void send_interested() { enqueue(wire::interested()); }
+    /// choke/unchoke пира с нашей стороны. При choke отбрасывает неотправленные блоки.
+    void set_choking(bool choke);
+    /// Убрать из очереди ещё не отправленный блок (Cancel от пира)
+    void cancel_queued(uint32_t index, uint32_t begin, uint32_t length);
+
+    void release_current_piece();
+    /// true, если пир уже имеет все куски торрента
+    bool peer_is_seed() const;
+
+    /// Просит у пира следующий кусок, если он нужен и можно (пир нас не choke'ает).
+    void try_request();
+
+  private:
+    void push_out(Out o);
+    awaitable<bool> do_handshake();
+    awaitable<std::optional<Message>> recv_message_timeout(std::chrono::seconds timeout);
+    awaitable<void> reader();
+    awaitable<void> writer();
+    awaitable<void> housekeeper();
+    void on_exit();
+    void send_bitfield_if_any();
+    void handle_piece(const Message &msg);
+    void handle_request(const Message &msg);
+    bool request_next_piece();
 };
 
 #endif // INCLUDE_ASYNC_HPP_

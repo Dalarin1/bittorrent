@@ -57,7 +57,7 @@ struct PieceStatus {
     std::mutex mut;
     // Verifying добавлен в конец, чтобы не менять числовые значения в старых .state
     enum class State : uint8_t { Missing, Downloading, Done, Verifying } state = State::Missing;
-    // Соединение (PeerConn2*), которое сейчас качает этот кусок. Нужно, чтобы блоки
+    // Соединение (PeerConn*), которое сейчас качает этот кусок. Нужно, чтобы блоки
     // от других пиров / запоздавшие блоки не мешались в чужой буфер.
     const void *owner = nullptr;
     std::vector<uint8_t> buffer;
