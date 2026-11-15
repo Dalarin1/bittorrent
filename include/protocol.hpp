@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cctype>
 #include "asio.hpp"
+#include "race.hpp"
 #include "asio/ssl.hpp"
 #include "spdlog/spdlog.h"
 using tcp = asio::ip::tcp;
@@ -145,7 +146,19 @@ struct AsyncHttpConn {
         co_return response{status_code == 200, status_code, std::move(body)};
     }
 
+    // Общий таймаут на весь запрос к трекеру (резолв + подключение + ответ): без него
+    // зависший трекер подвешивал и обычный announce, и корректное завершение.
     awaitable<response> async_get(std::string path) {
+        auto r = co_await race::with_timeout(async_get_impl(std::move(path)),
+                                             std::chrono::seconds(20));
+        if (!r) {
+            spdlog::error("Tracker request timed out");
+            co_return response{false, 0, "tracker request timed out"};
+        }
+        co_return std::move(*r);
+    }
+
+    awaitable<response> async_get_impl(std::string path) {
         spdlog::debug("CALL async_get ");
         if (protocol == "udp") {
             spdlog::error("UDP trackers are not supported yet ({})", host);
