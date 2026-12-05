@@ -260,8 +260,6 @@ struct PeerComparer {
 
 std::vector<Peer> parse_peers(const std::string &peers_binary);
 
-std::string find_info_hash(std::istream &file);
-
 void print_torrent(const Torrent &torrent);
 
 #endif // INCLUDE_TORRENT_HPP_

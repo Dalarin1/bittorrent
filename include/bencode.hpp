@@ -40,12 +40,8 @@ struct BencodeVal {
     const BEN_Dict *get_if_dict() const { return std::get_if<BEN_Dict>(&data); }
 };
 
-BencodeVal _read_int(std::istream &);
-BencodeVal _read_str(std::istream &);
-BencodeVal _read_list(std::istream &);
-BencodeVal _read_dict(std::istream &);
-
-BencodeVal read_bencode(std::istream &);
+// If requested, return the original encoding of the root dictionary's info value.
+BencodeVal read_bencode(std::istream &, std::string *raw_info = nullptr);
 
 std::string bencode_int(uint64_t val);
 std::string bencode_string(const std::string& str);

@@ -1,4 +1,7 @@
 #include "torrent.hpp"
+#include "protocol.hpp"
+#include <limits>
+#include <string_view>
 #include "spdlog/spdlog.h"
 #include "defer.hpp"
 #undef min
@@ -143,86 +146,143 @@ bool TorrentState::is_done() const {
     });
 }
 
-// ─── find_info_hash ──────────────────────────────────────────────────────────
+namespace {
 
-std::string find_info_hash(std::istream &file) {
-    std::string raw((std::istreambuf_iterator<char>(file)),
-                    std::istreambuf_iterator<char>());
-    size_t pos = raw.find("4:info");
-    if (pos == std::string::npos)
-        throw std::runtime_error("No info key in torrent file");
-    pos += 6;
-    std::istringstream ss(raw.substr(pos));
-    std::streampos start = ss.tellg();
-    BencodeVal info_val = read_bencode(ss);
-    std::streampos end = ss.tellg();
-    std::string info_raw = raw.substr(pos, (size_t)end - (size_t)start);
-    std::string hash = sha1_hex(info_raw);
-    spdlog::debug("Computed info_hash: {}", hash);
-    return hash;
+constexpr uint64_t MAX_PIECE_LENGTH = 64 * 1024 * 1024;
+constexpr size_t PIECE_HASH_SIZE = 20;
+constexpr uint64_t MAX_TOTAL_LENGTH =
+    std::min<uint64_t>((std::numeric_limits<size_t>::max)(),
+                       (std::numeric_limits<int64_t>::max)());
+
+[[noreturn]] void invalid_metadata(std::string_view field, std::string_view reason) {
+    throw std::runtime_error("Invalid torrent field '" + std::string(field) +
+                             "': " + std::string(reason));
 }
 
-// ─── Torrent ─────────────────────────────────────────────────────────────────
+const BencodeVal &required(const BEN_Dict &dict, const char *name) {
+    const auto it = dict.find(name);
+    if (it == dict.end())
+        invalid_metadata(name, "required field is missing");
+    return it->second;
+}
+
+const BEN_Dict &dictionary(const BencodeVal &value, const char *field) {
+    if (const auto *dict = value.get_if_dict())
+        return *dict;
+    invalid_metadata(field, "expected a dictionary");
+}
+
+const BEN_List &list(const BencodeVal &value, const char *field) {
+    if (const auto *items = value.get_if_list())
+        return *items;
+    invalid_metadata(field, "expected a list");
+}
+
+const BEN_Str &byte_string(const BencodeVal &value, const char *field) {
+    if (const auto *text = value.get_if_str())
+        return *text;
+    invalid_metadata(field, "expected a byte string");
+}
+
+uint64_t unsigned_integer(const BencodeVal &value, const char *field) {
+    const auto *number = value.get_if_int();
+    if (!number || *number < 0)
+        invalid_metadata(field, "expected a non-negative integer");
+    return static_cast<uint64_t>(*number);
+}
+
+const BEN_Str &path_component(const BencodeVal &value, const char *field) {
+    const auto &text = byte_string(value, field);
+    if (text.empty() || text == "." || text == ".." ||
+        text.find_first_of("/\\") != std::string::npos ||
+        text.find('\0') != std::string::npos || fs::path(text).has_root_path())
+        invalid_metadata(field, "expected a single relative path component");
+    return text;
+}
+
+} // namespace
 
 Torrent::Torrent(fs::path filename) {
-    auto file = std::ifstream(filename, std::ios::binary);
-    BencodeVal data = read_bencode(file);
+    std::ifstream file(filename, std::ios::binary);
+    if (!file)
+        throw std::runtime_error("Cannot open torrent file: " + filename.string());
+    std::string raw_info;
+    const auto data = read_bencode(file, &raw_info);
+    const auto &dict = dictionary(data, "root");
+    const auto &metadata = dictionary(required(dict, "info"), "info");
 
-    if (!data.is_dict())
-        throw std::runtime_error(
-            "Invalid torrent file: top-level element is not a dictionary");
+    announce_url = byte_string(required(dict, "announce"), "announce");
+    if (announce_url.empty() || std::any_of(announce_url.begin(), announce_url.end(),
+            [](unsigned char ch) { return ch <= 0x20 || ch == 0x7f; }))
+        invalid_metadata("announce", "expected a non-empty URL without whitespace or control characters");
+    const auto tracker = parse_url(announce_url);
+    if (tracker.host.empty() || (tracker.protocol != "http" && tracker.protocol != "https" &&
+                                 tracker.protocol != "udp"))
+        invalid_metadata("announce", "expected an HTTP, HTTPS or UDP tracker URL");
 
-    BEN_Dict dict = data.get_dict();
-    BEN_Dict info_dict = dict.at("info").get_dict();
-    announce_url = dict.at("announce").get_str();
-    spdlog::debug("Announce URL: {}", announce_url);
+    info.name = path_component(required(metadata, "name"), "name");
+    info.piece_length = unsigned_integer(required(metadata, "piece length"), "piece length");
+    if (info.piece_length == 0 || info.piece_length > MAX_PIECE_LENGTH)
+        invalid_metadata("piece length", "supported range is 1 byte to 64 MiB");
 
-    auto f = std::ifstream(fs::path(filename), std::ios::binary);
-    info_hash = find_info_hash(f);
-    spdlog::info("info_hash: {}", info_hash);
+    const auto length = metadata.find("length");
+    const auto files = metadata.find("files");
+    if ((length == metadata.end()) == (files == metadata.end()))
+        invalid_metadata("info", "expected exactly one of length or files");
 
-    for (int i = 0; i < 40; i += 2)
-        info_hash_raw[i / 2] =
-            static_cast<uint8_t>(std::stoi(info_hash.substr(i, 2), 0, 16));
-
-    for (size_t i = 0; i < 40; i += 2) {
-        unsigned char byte = std::stoi(info_hash.substr(i, 2), 0, 16);
-        char buf[4];
-        snprintf(buf, sizeof(buf), "%%%02X", byte);
-        urlencoded_info_hash += buf;
-    }
-
-    info.piece_length = info_dict.at("piece length").get_int();
-    info.name = info_dict.at("name").get_str();
-    spdlog::info("Torrent name: {}", info.name);
-    spdlog::debug("Piece length: {}", info.piece_length);
-
-    if (info_dict.count("length") > 0) {
-        info.length = info_dict.at("length").get_int();
-        total_length = info.length;
-        spdlog::info("Single-file mode, size: {} bytes", total_length);
-    } else
-        info.length = 0;
-
-    if (info_dict.count("files") > 0) {
-        size_t len = 0;
-        for (const auto &file : info_dict.at("files").get_list()) {
-            auto f = Torrent::file();
-            f.length = file.get_dict().at("length").get_int();
-            len += f.length;
-            for (const auto &path_part : file.get_dict().at("path").get_list())
-                f.path.push_back(path_part.get_str());
-            info.files.push_back(f);
+    info.length = 0;
+    uint64_t total = 0;
+    if (length != metadata.end()) {
+        info.length = unsigned_integer(length->second, "length");
+        if (info.length > MAX_TOTAL_LENGTH)
+            invalid_metadata("length", "file size exceeds the supported range");
+        total = info.length;
+    } else {
+        const auto &entries = list(files->second, "files");
+        if (entries.empty())
+            invalid_metadata("files", "file list is empty");
+        info.files.reserve(entries.size());
+        for (const auto &item : entries) {
+            const auto &entry = dictionary(item, "files entry");
+            Torrent::file part;
+            part.length = unsigned_integer(required(entry, "length"), "files.length");
+            if (part.length > MAX_TOTAL_LENGTH - total)
+                invalid_metadata("files.length", "total file size exceeds the supported range");
+            const auto &parts = list(required(entry, "path"), "files.path");
+            if (parts.empty())
+                invalid_metadata("files.path", "path is empty");
+            for (const auto &component : parts)
+                part.path.push_back(path_component(component, "files.path"));
+            total += part.length;
+            info.files.push_back(std::move(part));
         }
-        total_length = len;
-        spdlog::info("Multi-file mode, {} files, total size: {} bytes", info.files.size(),
-                     total_length);
+    }
+    total_length = static_cast<size_t>(total);
+
+    const auto &hashes = byte_string(required(metadata, "pieces"), "pieces");
+    const auto expected = total / info.piece_length + (total % info.piece_length != 0);
+    if (hashes.size() % PIECE_HASH_SIZE != 0 || hashes.size() / PIECE_HASH_SIZE != expected)
+        invalid_metadata("pieces", "hash count does not match file size and piece length");
+    info.pieces.reserve(hashes.size() / PIECE_HASH_SIZE);
+    for (size_t offset = 0; offset < hashes.size(); offset += PIECE_HASH_SIZE)
+        info.pieces.push_back(hashes.substr(offset, PIECE_HASH_SIZE));
+
+    const auto digest = sha1(raw_info);
+    constexpr std::string_view hex = "0123456789abcdef";
+    constexpr std::string_view upper_hex = "0123456789ABCDEF";
+    for (size_t i = 0; i < info_hash_raw.size(); ++i) {
+        const auto byte = static_cast<uint8_t>(digest[i]);
+        info_hash_raw[i] = byte;
+        info_hash.push_back(hex[byte >> 4]);
+        info_hash.push_back(hex[byte & 0x0F]);
+        urlencoded_info_hash += {'%', upper_hex[byte >> 4], upper_hex[byte & 0x0F]};
     }
 
-    std::string pieces_str = dict["info"].get_dict().at("pieces").get_str();
-    for (size_t i = 0; i < pieces_str.size(); i += 20)
-        info.pieces.push_back(pieces_str.substr(i, 20));
-    spdlog::debug("Loaded {} pieces", info.pieces.size());
+    spdlog::info("info_hash: {}", info_hash);
+    spdlog::info("Torrent name: {}", info.name);
+    spdlog::info("{}-file mode, size: {} bytes",
+                 info.files.empty() ? "Single" : "Multi", total_length);
+    spdlog::debug("Piece length: {}, loaded {} pieces", info.piece_length, info.pieces.size());
 }
 
 // ─── print_torrent ───────────────────────────────────────────────────────────
@@ -285,7 +345,7 @@ void TorrentState::init_torfiles(fs::path where) {
     defer({ files_built = true; });
 
     // multi-file
-    if (torrent.info.length == 0) {
+    if (!torrent.info.files.empty()) {
 
         size_t offset = 0;
         for (auto &file : torrent.info.files) {

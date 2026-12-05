@@ -48,6 +48,11 @@ if(BUILD_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
             "${Python3_EXECUTABLE}" -u "${PROJECT_SOURCE_DIR}/tests/itest.py")
     set_tests_properties(bittorrent.integration PROPERTIES TIMEOUT 150)
 
+    add_test(NAME bittorrent.metainfo
+        COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/test_metainfo.py"
+            "$<TARGET_FILE:main>")
+    set_tests_properties(bittorrent.metainfo PROPERTIES TIMEOUT 20)
+
     add_test(NAME bittorrent.race COMMAND race_test)
     set_tests_properties(bittorrent.race PROPERTIES TIMEOUT 5)
 

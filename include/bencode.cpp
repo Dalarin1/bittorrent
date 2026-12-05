@@ -1,137 +1,147 @@
 #include "bencode.hpp"
 
-BencodeVal _read_int(std::istream &file) {
-    std::string buf;
-    buf.reserve(21);
-    char c;
-    bool neg = false;
+#include <array>
+#include <charconv>
+#include <stdexcept>
+#include <string_view>
 
-    file.read(&c, 1);
-    while (file.read(&c, 1)) {
-        if (c == 'e')
-            break;
-        if (c == '-') {
-            neg = true;
-            continue;
-        }
-        buf.push_back(c);
+namespace {
+
+constexpr size_t MAX_INPUT_BYTES = 16 * 1024 * 1024;
+constexpr size_t MAX_DEPTH = 64;
+constexpr size_t MAX_VALUES = 250000;
+
+class Decoder {
+  public:
+    explicit Decoder(std::string_view input) : input(input) {}
+
+    BencodeVal parse() {
+        auto result = value(0);
+        if (pos != input.size())
+            fail("trailing bytes");
+        return result;
     }
 
-    BEN_Int val = std::stoll(buf);
-    if (neg)
-        val = -val;
-    return BencodeVal{val};
-}
+    std::string_view info_bytes;
 
-BencodeVal _read_str(std::istream &file) {
-    std::string len_buf;
-    char c;
+  private:
+    std::string_view input;
+    size_t pos = 0;
+    size_t remaining_values = MAX_VALUES;
 
-    while (file.read(&c, 1)) {
-        if (c == ':')
-            break;
-        if (!std::isdigit(static_cast<unsigned char>(c))) {
-            std::cerr << "Error: non-digit '" << c << "' before ':' in _read_str()\n";
-            throw std::runtime_error("Invalid bencode string length");
-        }
-        len_buf.push_back(c);
+    [[noreturn]] void fail(const char *reason) const {
+        throw std::runtime_error("Invalid bencode at byte " + std::to_string(pos) +
+                                 ": " + reason);
     }
 
-    if (len_buf.empty())
-        throw std::runtime_error("Empty length in _read_str()");
+    char peek() const {
+        if (pos == input.size())
+            fail("unexpected end of input");
+        return input[pos];
+    }
 
-    size_t len = std::stoul(len_buf);
-    std::string res(len, '\0');
-    file.read(res.data(), len);
-    return BencodeVal{res};
-}
+    std::string_view take_until(char delimiter) {
+        const auto end = input.find(delimiter, pos);
+        if (end == std::string_view::npos)
+            fail("missing delimiter");
+        const auto field = input.substr(pos, end - pos);
+        pos = end + 1;
+        return field;
+    }
 
-BencodeVal _read_list(std::istream &file) {
-    char c;
-    file.read(&c, 1); // пропустить 'l'
+    std::string string() {
+        const auto field = take_until(':');
+        if (field.empty() || field.front() < '0' || field.front() > '9' ||
+            (field.size() > 1 && field.front() == '0'))
+            fail("invalid string length");
+        size_t length = 0;
+        const auto end = field.data() + field.size();
+        const auto result = std::from_chars(field.data(), end, length);
+        if (result.ec != std::errc{} || result.ptr != end)
+            fail("invalid string length");
+        if (length > input.size() - pos)
+            fail("truncated string");
+        const auto bytes = input.substr(pos, length);
+        pos += length;
+        return std::string(bytes);
+    }
 
-    BEN_List res;
-    while (true) {
-        int peekc = file.peek();
-        if (peekc == EOF)
-            break;
-        c = static_cast<char>(peekc);
-        if (c == 'e') {
-            file.read(&c, 1);
-            break;
+    BencodeVal integer() {
+        ++pos;
+        const auto field = take_until('e');
+        BEN_Int number = 0;
+        const auto end = field.data() + field.size();
+        const auto result = std::from_chars(field.data(), end, number);
+        if (result.ec != std::errc{} || result.ptr != end || field == "-0" ||
+            (field.size() > 1 && field.front() == '0') ||
+            (field.size() > 2 && field[0] == '-' && field[1] == '0'))
+            fail("invalid integer");
+        return BencodeVal(number);
+    }
+
+    BencodeVal list(size_t depth) {
+        ++pos;
+        BEN_List result;
+        while (peek() != 'e')
+            result.push_back(value(depth + 1));
+        ++pos;
+        return BencodeVal(std::move(result));
+    }
+
+    BencodeVal dictionary(size_t depth) {
+        ++pos;
+        BEN_Dict result;
+        while (peek() != 'e') {
+            auto key = string();
+            const auto start = pos;
+            auto item = value(depth + 1);
+            if (depth == 0 && key == "info")
+                info_bytes = input.substr(start, pos - start);
+            if (!result.emplace(std::move(key), std::move(item)).second)
+                fail("duplicate dictionary key");
         }
+        ++pos;
+        return BencodeVal(std::move(result));
+    }
 
-        if (c == 'i')
-            res.push_back(_read_int(file));
-        else if ('0' <= c && c <= '9')
-            res.push_back(_read_str(file));
-        else if (c == 'l')
-            res.push_back(_read_list(file));
-        else if (c == 'd')
-            res.push_back(_read_dict(file));
-        else {
-            file.read(&c, 1);
+    BencodeVal value(size_t depth) {
+        if (depth > MAX_DEPTH)
+            fail("nesting limit exceeded");
+        if (remaining_values == 0)
+            fail("value count limit exceeded");
+        --remaining_values;
+        const char tag = peek();
+        switch (tag) {
+        case 'i': return integer();
+        case 'l': return list(depth);
+        case 'd': return dictionary(depth);
+        default:
+            if (tag >= '0' && tag <= '9')
+                return BencodeVal(string());
+            fail("invalid value");
         }
     }
-    return BencodeVal{std::move(res)};
-}
+};
 
-BencodeVal _read_dict(std::istream &file) {
-    char c;
-    file.read(&c, 1); // пропустить 'd'
+} // namespace
 
-    BEN_Dict res;
-    while (true) {
-        int peekc = file.peek();
-        if (peekc == EOF)
-            break;
-        c = static_cast<char>(peekc);
-        if (c == 'e') {
-            file.read(&c, 1);
-            break;
-        }
-
-        std::string key = _read_str(file).get_str();
-
-        peekc = file.peek();
-        if (peekc == EOF)
-            break;
-        c = static_cast<char>(peekc);
-
-        if (c == 'i')
-            res.emplace(std::move(key), _read_int(file));
-        else if ('0' <= c && c <= '9')
-            res.emplace(std::move(key), _read_str(file));
-        else if (c == 'l')
-            res.emplace(std::move(key), _read_list(file));
-        else if (c == 'd')
-            res.emplace(std::move(key), _read_dict(file));
-        else {
-            file.read(&c, 1);
-        }
+BencodeVal read_bencode(std::istream &file, std::string *raw_info) {
+    std::string input;
+    std::array<char, 8192> chunk;
+    while (file.read(chunk.data(), chunk.size()) || file.gcount() != 0) {
+        const auto size = static_cast<size_t>(file.gcount());
+        if (size > MAX_INPUT_BYTES - input.size())
+            throw std::runtime_error("Bencode input exceeds 16 MiB");
+        input.append(chunk.data(), size);
     }
-    return BencodeVal{std::move(res)};
-}
+    if (file.bad() || !file.eof())
+        throw std::runtime_error("Could not read bencode input");
 
-BencodeVal read_bencode(std::istream &file) {
-    BencodeVal res;
-    int tmp;
-    char c;
-    tmp = file.peek();
-    if (tmp == EOF)
-        return res;
-    c = static_cast<char>(tmp);
-    if (c == 'i')
-        return _read_int(file);
-    if (c == 'l') {
-        return _read_list(file);
-    }
-    if (c == 'd') {
-        return _read_dict(file);
-    }
-    if (('0' <= c && c <= '9'))
-        return _read_str(file);
-    return res;
+    Decoder decoder(input);
+    auto result = decoder.parse();
+    if (raw_info)
+        raw_info->assign(decoder.info_bytes);
+    return result;
 }
 
 std::string encode_bencode(const BencodeVal &val) {

@@ -56,9 +56,7 @@ struct App {
         spdlog::debug("Started {} threads", THREAD_COUNT);
     }
 
-    void add_torrent(fs::path torrent, fs::path dest_folder = fs::current_path()) {
-        // add and start new session
-        Torrent t(torrent);
+    void add_torrent(const Torrent &t, fs::path dest_folder = fs::current_path()) {
         Downloader *dl;
         {
             std::lock_guard<std::mutex> lock(sessions_mutex);

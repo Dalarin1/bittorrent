@@ -1,4 +1,5 @@
 #include <charconv>
+#include <optional>
 #include "torrent.hpp"
 #include "spdlog/spdlog.h"
 #include "spdlog/sinks/basic_file_sink.h"
@@ -50,20 +51,30 @@ int main(int argc, char **argv) {
             listen = tcp::endpoint(address, port);
         }
         if (arg == "-t" || arg == "--torrent") {
-            if (i + 1 >= argc) {
-                throw std::runtime_error("GDE TORRENT SUKA");
+            if (++i >= argc) {
+                spdlog::error("{} expects a torrent file", arg);
+                return 2;
             }
-            torrent = fs::path(argv[i + 1]);
+            torrent = fs::path(argv[i]);
         }
         if(arg == "-f" || arg == "--folder"){
-            if (i + 1 >= argc) {
-                throw std::runtime_error("GDE DESTINATION FOLDER SUKA");
+            if (++i >= argc) {
+                spdlog::error("{} expects a destination directory", arg);
+                return 2;
             }
-            dest_folder = fs::path(argv[i+1]);
+            dest_folder = fs::path(argv[i]);
         }
+    }
+
+    std::optional<Torrent> metadata;
+    try {
+        metadata.emplace(torrent);
+    } catch (const std::exception &error) {
+        spdlog::error("{}", error.what());
+        return 2;
     }
 
     App app(listen);
     app.seed = seed;
-    app.add_torrent(torrent, dest_folder);
+    app.add_torrent(*metadata, dest_folder);
 }
