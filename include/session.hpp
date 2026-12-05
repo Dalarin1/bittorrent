@@ -17,8 +17,9 @@ struct TorrentSession {
     TorrentState torrent_state;
     Downloader downloader;
 
-    explicit TorrentSession(asio::io_context &ioc, Torrent t, fs::path dst)
-        : ctx(ioc), torrent_state(t, dst), downloader(torrent_state, ctx) {}
+    explicit TorrentSession(asio::io_context &ioc, const Torrent &t, fs::path dst,
+                            StorageOptions options)
+        : ctx(ioc), torrent_state(t, dst, options), downloader(torrent_state, ctx) {}
 };
 
 struct App {
@@ -56,11 +57,11 @@ struct App {
         spdlog::debug("Started {} threads", THREAD_COUNT);
     }
 
-    void add_torrent(const Torrent &t, fs::path dest_folder = fs::current_path()) {
+    void add_torrent(const Torrent &t, fs::path dest_folder, StorageOptions options) {
         Downloader *dl;
         {
             std::lock_guard<std::mutex> lock(sessions_mutex);
-            sessions.emplace_back(ctx, t, dest_folder);
+            sessions.emplace_back(ctx, t, dest_folder, options);
             dl = &sessions.back().downloader;
             dl->port = listener.bound_port;
         }

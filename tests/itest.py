@@ -79,15 +79,19 @@ def req(i, b, l): return msg(6, struct.pack('>III', i, b, l))
 
 # ---------------- окружение ----------------
 def setup(workdir, have, tracker):
-    os.makedirs(workdir + '/dest')
+    os.makedirs(workdir)
     torrent = benc({'announce': f'http://127.0.0.1:{tracker.port}/announce', 'info': INFO})
     Path(workdir, 'good.torrent').write_bytes(torrent)
-    buf = bytearray(40000)
-    for i in have: buf[i*PL:(i+1)*PL] = piece(i)
-    off = 0
-    for n, l in FILES:
-        open(f'{workdir}/dest/{n}', 'wb').write(bytes(buf[off:off+l])); off += l
-    if have:  # состояние: files_built=1, куски из have -- Done
+    if have:  # bootstrap files and saved state for seeding scenarios
+        target = Path(workdir, 'dest', INFO['name'])
+        target.mkdir(parents=True)
+        buf = bytearray(40000)
+        for i in have:
+            buf[i*PL:(i+1)*PL] = piece(i)
+        off = 0
+        for n, length in FILES:
+            (target / n).write_bytes(buf[off:off+length])
+            off += length
         st = struct.pack('<?Q', True, NP)
         for i in range(NP):
             total = PL if i < NP - 1 else 40000 - PL * (NP - 1)
@@ -128,7 +132,7 @@ def peer_listener():
     return server
 
 def files_match(workdir):
-    got = b''.join(open(f'{workdir}/dest/{n}', 'rb').read() for n, _ in FILES)
+    got = b''.join(Path(workdir, 'dest', INFO['name'], n).read_bytes() for n, _ in FILES)
     return got == DATA
 
 # ====================== сценарий 1: входящее, раздача ======================
@@ -357,7 +361,7 @@ def scenario_resume(wd):
     with peer_listener() as first, peer_listener() as second:
         tr = Tracker(peers=[first.getsockname()])
         setup(wd, set(), tr)
-        saved = Path(wd, INFO_HASH.hex() + '.state')
+        state_dir = Path(wd)
 
         def serve(server, offered, requests):
             server.settimeout(8)
@@ -382,7 +386,8 @@ def scenario_resume(wd):
             requested = set()
             serve(first, {0}, requested)
             check(wait_log(wd, 'Piece 0 written to disk'), 'первый кусок записан до остановки')
-            check(stop(process) == 0 and saved.is_file(), 'Ctrl+C сохраняет состояние')
+            check(stop(process) == 0 and len(list(state_dir.glob(INFO_HASH.hex() + '.*.state'))) == 1,
+                  'Ctrl+C сохраняет состояние')
             tr.peers = [second.getsockname()]
             process = start(wd, ['--no-seed'])
             requested = set()

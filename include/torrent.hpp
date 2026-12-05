@@ -17,6 +17,7 @@
 #include "protocol.hpp"
 #include "sha1.hpp"
 #include "file.hpp"
+#include <optional>
 #include "asio.hpp"
 #undef min
 #undef max
@@ -76,11 +77,8 @@ struct TorFile {
     fs::path path;
     size_t size;
     size_t global_offset; // смещение начала файла в общем потоке байт торрента
-#ifdef USING_SFILE
+    uint64_t existing_size = 0;
     SFile descriptor;
-#else
-    std::fstream descriptor;
-#endif
     std::mutex mut;
 
     // не копируемый и не перемещаемый из-за mutex и fstream
@@ -135,13 +133,9 @@ struct PieceOrderer {
     }
 };
 
-struct ArrayHash {
-    size_t operator()(const std::array<uint8_t, 20>& a) const {
-        size_t seed = 0;
-        for (auto b : a)
-            seed ^= std::hash<uint8_t>{}(b) + 0x9e3779b9 + (seed << 6) + (seed >> 2);
-        return seed;
-    }
+struct StorageOptions {
+    bool reuse_existing = false;
+    bool legacy_layout = false;
 };
 
 struct TorrentState {
@@ -156,9 +150,8 @@ struct TorrentState {
     std::set<std::unique_ptr<TorFile>, TorFileOffsetComparer> torfiles;
 
     PieceOrderer piece_orderer;
-    inline static std::unordered_map<std::array<uint8_t, 20>, TorrentState *, ArrayHash> torrent_map;
 
-    TorrentState(const Torrent &t, fs::path dest_folder);
+    TorrentState(const Torrent &t, fs::path dest_folder, StorageOptions options = {});
     int next_missing_piece() const;
     int next_missing_piece(const std::vector<bool> &peer_bitfield) const;
     /// Атомарно находит Missing-кусок, который есть у пира, и помечает его
@@ -168,11 +161,8 @@ struct TorrentState {
     void release_piece(size_t index, const void *owner);
     bool is_done() const;
 
-    bool preallocate_files(fs::path where);
     // сохранение и загрузка из файла
-    bool try_save(fs::path file, const std::set<Peer, PeerComparer>& peers);
-    bool try_load(fs::path file, std::set<Peer, PeerComparer>& peers);
-    bool try_load(fs::path file);
+    bool try_save() const;
     // отдача
     std::vector<uint8_t> get_piece_by_index(size_t index) const;
 
@@ -191,9 +181,14 @@ struct TorrentState {
     void clear_downloading_pieces();
     uint64_t downloaded() const;
 
-    void  set_descriptors_to_readonly();
   private:
-    void init_torfiles(fs::path where);
+    fs::path state_path;
+    std::string layout_id;
+
+    void init_torfiles(const fs::path &where, StorageOptions options, bool resume);
+    std::optional<std::vector<bool>> read_state_hint(const fs::path &path, bool legacy) const;
+    void check_existing_pieces(const std::optional<std::vector<bool>> &hint);
+    bool read_range(uint64_t offset, uint8_t *out, size_t len, bool existing_only) const;
 };
 
 enum class MessageType : uint8_t {

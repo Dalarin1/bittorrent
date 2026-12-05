@@ -1,6 +1,8 @@
 #include "torrent.hpp"
 #include "protocol.hpp"
 #include <limits>
+#include <optional>
+#include <random>
 #include <string_view>
 #include "spdlog/spdlog.h"
 #include "defer.hpp"
@@ -34,15 +36,9 @@ std::vector<Peer> parse_peers(const std::string &peers_binary) {
 
 // ─── TorrentState ────────────────────────────────────────────────────────────
 
-TorrentState::TorrentState(const Torrent &t, fs::path dest_folder = fs::current_path())
+TorrentState::TorrentState(const Torrent &t, fs::path dest_folder, StorageOptions options)
     : torrent(t), piece_orderer(t.info.pieces.size()) {
-    torrent_map[torrent.info_hash_raw] = this;
-
     pieces.resize(t.info.pieces.size());
-    // for(size_t i = 0; i < t.info.pieces.size(); i++){
-    //     pieces.push_back();
-    // }
-
 
     client_id = "-BT7105-123456789101";
     for (size_t i = 0; i < pieces.size(); i++) {
@@ -55,28 +51,35 @@ TorrentState::TorrentState(const Torrent &t, fs::path dest_folder = fs::current_
         pieces[i].last_interacted = std::chrono::steady_clock::now();
     }
 
-    if (fs::exists(fs::path(torrent.info_hash + ".state"))) {
-        bool success = try_load(fs::path(torrent.info_hash + ".state"));
+    auto destination = fs::absolute(dest_folder).lexically_normal();
+    if (destination.filename().empty() && destination != destination.root_path())
+        destination = destination.parent_path();
+    const auto path_bytes = destination.generic_u8string();
+    const bool legacy_layout = options.legacy_layout && !t.info.files.empty();
+    std::string layout_key = legacy_layout ? "legacy\n" : "standard\n";
+    layout_key.append(reinterpret_cast<const char *>(path_bytes.data()), path_bytes.size());
+    layout_id = sha1_hex(layout_key);
+    state_path = fs::current_path() / (t.info_hash + "." + layout_id + ".state");
 
-        if (!success) {
-            spdlog::error("State file loading failed; Creating torrent files");
-            if (!preallocate_files(dest_folder)) {
-                throw std::runtime_error("Cannot create torrent files in " +
-                                         dest_folder.string());
-            }
-        } else {
-            init_torfiles(dest_folder);
-            spdlog::info("State successfully loaded");
-        }
-    } else {
-        spdlog::warn("State file not exists; Creating torrent files");
-        // Результат раньше игнорировался: при ошибке (нет прав, небезопасный путь
-        // в торренте) торрент "качался" с пустым torfiles, а данные уходили в никуда.
-        if (!preallocate_files(dest_folder)) {
-            throw std::runtime_error("Cannot create torrent files in " +
-                                     dest_folder.string());
+    auto hint = read_state_hint(state_path, false);
+    if (!hint && !fs::exists(state_path)) {
+        hint = read_state_hint(fs::current_path() / (t.info_hash + ".state"), true);
+        if (hint && !legacy_layout && !options.reuse_existing && !t.info.files.empty()) {
+            const auto any_files_at = [&](const fs::path &root) {
+                return std::any_of(t.info.files.begin(), t.info.files.end(),
+                    [&](const Torrent::file &file) {
+                        auto path = root;
+                        for (const auto &component : file.path)
+                            path /= component;
+                        return fs::exists(path);
+                    });
+            };
+            if (!any_files_at(destination / t.info.name) && any_files_at(destination))
+                throw std::runtime_error("Legacy output files found; use --legacy-layout to resume");
         }
     }
+    init_torfiles(destination, options, hint.has_value());
+    check_existing_pieces(hint);
 
     spdlog::debug("TorrentState initialized: {} pieces, total {} bytes", pieces.size(),
                   t.total_length);
@@ -197,6 +200,28 @@ const BEN_Str &path_component(const BencodeVal &value, const char *field) {
         text.find_first_of("/\\") != std::string::npos ||
         text.find('\0') != std::string::npos || fs::path(text).has_root_path())
         invalid_metadata(field, "expected a single relative path component");
+#ifdef _WIN32
+    if (text.find_first_of("<>:\"|?*") != std::string::npos ||
+        text.back() == '.' || text.back() == ' ' ||
+        std::any_of(text.begin(), text.end(), [](unsigned char ch) { return ch < 0x20; }))
+        invalid_metadata(field, "invalid Windows filename");
+    auto device = fs::path(text).wstring();
+    if (const auto dot = device.find(L'.'); dot != std::wstring::npos)
+        device.resize(dot);
+    while (!device.empty() && device.back() == L' ')
+        device.pop_back();
+    const auto equals = [&](const wchar_t *name) {
+        return CompareStringOrdinal(device.c_str(), -1, name, -1, TRUE) == CSTR_EQUAL;
+    };
+    if (equals(L"CON") || equals(L"PRN") || equals(L"AUX") || equals(L"NUL") ||
+        equals(L"CONIN$") || equals(L"CONOUT$") ||
+        (device.size() == 4 &&
+         ((device.back() >= L'1' && device.back() <= L'9') ||
+          device.back() == L'\u00b9' || device.back() == L'\u00b2' || device.back() == L'\u00b3') &&
+         (CompareStringOrdinal(device.c_str(), 3, L"COM", 3, TRUE) == CSTR_EQUAL ||
+          CompareStringOrdinal(device.c_str(), 3, L"LPT", 3, TRUE) == CSTR_EQUAL)))
+        invalid_metadata(field, "reserved Windows device name");
+#endif
     return text;
 }
 
@@ -299,7 +324,7 @@ void print_torrent(const Torrent &t) {
     };
 
     std::cout << "Torrent:\n";
-    std::cout << "  announce_url: " << t.announce_url << "\n";
+    std::cout << "  tracker host: " << get_url_hostname(t.announce_url) << "\n";
     std::cout << "  info_hash: ";
     print_safe(t.info_hash);
     std::cout << "\n";
@@ -322,221 +347,253 @@ void print_torrent(const Torrent &t) {
     }
 }
 
-// ─── preallocate_files ─────────────────────────────────────────────────────────
-bool TorrentState::preallocate_files(fs::path where) {
-    spdlog::debug("Preallocating files");
+namespace {
+
+struct OutputFile {
+    fs::path path;
+    uint64_t size;
+    bool exists = false;
+    uint64_t existing_size = 0;
+};
+
+struct OutputPathLess {
+    bool operator()(const fs::path &left, const fs::path &right) const {
+#ifdef _WIN32
+        if (const int order = CompareStringOrdinal(left.c_str(), -1, right.c_str(), -1, TRUE))
+            return order == CSTR_LESS_THAN;
+#endif
+        return left < right;
+    }
+};
+
+void inspect_layout(std::vector<OutputFile> &layout, bool resume, bool reuse) {
+    std::set<fs::path, OutputPathLess> files;
+    std::set<fs::path, OutputPathLess> directories;
+    for (auto &entry : layout) {
+        if (directories.contains(entry.path) || !files.insert(entry.path).second)
+            throw std::runtime_error("Conflicting output file paths: " + entry.path.string());
+        auto parent = entry.path.parent_path();
+        if (!directories.contains(parent))
+            storage::check_directory_chain(parent);
+        while (parent != parent.root_path()) {
+            if (files.contains(parent))
+                throw std::runtime_error("Output path is both file and directory: " + parent.string());
+            if (!directories.insert(parent).second)
+                break;
+            parent = parent.parent_path();
+        }
+
+        std::error_code error;
+        const auto status = fs::symlink_status(entry.path, error);
+        if (error && error != std::errc::no_such_file_or_directory)
+            throw fs::filesystem_error("Cannot inspect output file", entry.path, error);
+        entry.exists = fs::exists(status);
+        if (!entry.exists)
+            continue;
+        if (!fs::is_regular_file(status) || fs::hard_link_count(entry.path) != 1)
+            throw std::runtime_error("Output target is not a plain file: " + entry.path.string());
+        if (!resume && !reuse)
+            throw std::runtime_error("Output file already exists; use --reuse-files to reuse it: " +
+                                     entry.path.string());
+        entry.existing_size = fs::file_size(entry.path);
+        if (entry.existing_size > entry.size)
+            throw std::runtime_error("Existing output file has the wrong size: " + entry.path.string());
+    }
+}
+
+} // namespace
+
+void TorrentState::init_torfiles(const fs::path &where, StorageOptions options, bool resume) {
+    auto root = fs::absolute(where).lexically_normal();
+    std::vector<OutputFile> layout;
+    if (torrent.info.files.empty()) {
+        layout.push_back({root / torrent.info.name, torrent.info.length});
+    } else {
+        if (!options.legacy_layout)
+            root /= torrent.info.name;
+        layout.reserve(torrent.info.files.size());
+        for (const auto &file : torrent.info.files) {
+            auto path = root;
+            for (const auto &component : file.path)
+                path /= component;
+            layout.push_back({std::move(path), file.length});
+        }
+    }
+
+    inspect_layout(layout, resume, options.reuse_existing);
+
+    decltype(torfiles) opened;
+    uint64_t offset = 0;
+    for (const auto &entry : layout) {
+        auto descriptor = SFile::open(entry.path, entry.exists ? entry.existing_size : entry.size,
+                                      entry.exists);
+        if (entry.exists && entry.existing_size < entry.size && !descriptor.resize(entry.size))
+            throw std::runtime_error("Cannot extend short output file: " + entry.path.string());
+        // Empty files share the next file's offset and have no byte range.
+        if (entry.size != 0) {
+            auto file = std::make_unique<TorFile>();
+            file->descriptor = std::move(descriptor);
+            file->path = entry.path;
+            file->global_offset = offset;
+            file->size = entry.size;
+            file->existing_size = entry.existing_size;
+            opened.emplace(std::move(file));
+        }
+        offset += entry.size;
+    }
+    torfiles.swap(opened);
+    files_built = true;
+}
+
+namespace {
+
+constexpr std::string_view STATE_MAGIC = "BTSTATE1\n";
+
+std::optional<std::vector<bool>> read_legacy_state(std::istream &file,
+                                                   const std::deque<PieceStatus> &pieces) {
+    // Older releases stored native size_t and little/native-endian integers.
+    // Read the flag and enum as bytes to avoid constructing invalid values.
+    char built = 0;
+    size_t count = 0;
+    if (!file.get(built) || built != 1 ||
+        !file.read(reinterpret_cast<char *>(&count), sizeof(count)) || count != pieces.size())
+        return std::nullopt;
+
+    std::vector<bool> hint(count);
+    for (size_t i = 0; i < count; ++i) {
+        char status = 0;
+        size_t buffered = 0;
+        uint32_t downloaded = 0, total = 0;
+        if (!file.get(status) || static_cast<unsigned char>(status) > 3 ||
+            !file.read(reinterpret_cast<char *>(&buffered), sizeof(buffered)) ||
+            buffered > pieces[i].total_size ||
+            !file.seekg(static_cast<std::streamoff>(buffered), std::ios::cur) ||
+            !file.read(reinterpret_cast<char *>(&downloaded), sizeof(downloaded)) ||
+            !file.read(reinterpret_cast<char *>(&total), sizeof(total)) ||
+            total != pieces[i].total_size || downloaded > total)
+            return std::nullopt;
+        hint[i] = status == static_cast<char>(PieceStatus::State::Done) && downloaded == total;
+    }
+    if (file.peek() != std::char_traits<char>::eof() || file.bad())
+        return std::nullopt;
+    return hint;
+}
+
+} // namespace
+
+std::optional<std::vector<bool>> TorrentState::read_state_hint(const fs::path &path, bool legacy) const {
     try {
-        fs::create_directories(where);
-        init_torfiles(where);
+        std::error_code error;
+        const auto status = fs::symlink_status(path, error);
+        if (error == std::errc::no_such_file_or_directory || status.type() == fs::file_type::not_found)
+            return std::nullopt;
+        if (error || !fs::is_regular_file(status))
+            throw std::runtime_error("State is not a readable regular file");
+        std::ifstream file(path, std::ios::binary);
+        if (!file)
+            throw std::runtime_error("Cannot open state file");
+        if (legacy) {
+            if (auto hint = read_legacy_state(file, pieces))
+                return hint;
+            throw std::runtime_error("Invalid legacy state");
+        }
+
+        std::array<char, STATE_MAGIC.size()> header{};
+        if (!file.read(header.data(), header.size()) ||
+            std::string_view(header.data(), header.size()) != STATE_MAGIC)
+            throw std::runtime_error("Unsupported state version");
+
+        const auto value = read_bencode(file);
+        const auto &state = value.get_dict();
+        const auto &bitmap = state.at("pieces").get_str();
+        if (state.at("info_hash").get_str() != torrent.info_hash ||
+            state.at("layout").get_str() != layout_id ||
+            state.at("count").get_int() != static_cast<int64_t>(pieces.size()) ||
+            bitmap.size() != (pieces.size() + 7) / 8)
+            throw std::runtime_error("State does not match the torrent and output layout");
+
+        std::vector<bool> hint(pieces.size());
+        for (size_t i = 0; i < hint.size(); ++i)
+            hint[i] = (static_cast<unsigned char>(bitmap[i / 8]) & (0x80 >> (i % 8))) != 0;
+        return hint;
+    } catch (const std::exception &error) {
+        spdlog::warn("Ignoring state: {}", error.what());
+        return std::nullopt;
+    }
+}
+
+bool TorrentState::try_save() const {
+    if (!files_built)
+        return false;
+    std::string bitmap((pieces.size() + 7) / 8, '\0');
+    for (size_t i = 0; i < pieces.size(); ++i) {
+        if (pieces[i].state == PieceStatus::State::Done)
+            bitmap[i / 8] |= static_cast<char>(0x80 >> (i % 8));
+    }
+    std::string data(STATE_MAGIC);
+    data += bencode_dict({
+        {"count", bencode_int(static_cast<uint64_t>(pieces.size()))},
+        {"info_hash", bencode_string(torrent.info_hash)},
+        {"layout", bencode_string(layout_id)},
+        {"pieces", bencode_string(bitmap)},
+    });
+
+    auto temp = state_path;
+    temp += "." + std::to_string(std::random_device{}()) + ".tmp";
+    bool created = false;
+    try {
+        {
+            auto file = SFile::open(temp, 0, false);
+            created = true;
+            if (!file.write(data.data(), data.size(), 0) || !file.sync())
+                throw std::runtime_error("Cannot write or sync temporary state");
+        }
+        fs::rename(temp, state_path);
         return true;
-    } catch (const std::exception &e) {
-        spdlog::error("preallocate_files failed: {}", e.what());
+    } catch (const std::exception &error) {
+        if (created) {
+            std::error_code remove_error;
+            fs::remove(temp, remove_error);
+        }
+        spdlog::error("Cannot save state: {}", error.what());
         return false;
     }
 }
 
-// ─── init_torfiles ─────────────────────────────────────────────────────────
-
-void TorrentState::init_torfiles(fs::path where) {
-    if (!torfiles.empty()) {
-        spdlog::error("init_torfiles: torfiles not empty");
+void TorrentState::check_existing_pieces(const std::optional<std::vector<bool>> &hint) {
+    if (std::none_of(torfiles.begin(), torfiles.end(), [](const auto &file) {
+            return file->existing_size != 0;
+        }))
         return;
-    }
-    defer({ files_built = true; });
 
-    // multi-file
-    if (!torrent.info.files.empty()) {
-
-        size_t offset = 0;
-        for (auto &file : torrent.info.files) {
-            fs::path file_path = where;
-            for (auto &entry : file.path) {
-                // Пути приходят из .torrent -- не даём вылезти из папки загрузки
-                if (entry.empty() || entry == "." || entry == ".." ||
-                    entry.find_first_of("/\\") != std::string::npos ||
-                    fs::path(entry).is_absolute()) {
-                    throw std::runtime_error("unsafe path component in torrent: " + entry);
-                }
-                file_path /= entry;
-            }
-            fs::create_directories(file_path.parent_path());
-
-            // Файл нулевой длины: создаём пустой и НЕ кладём в torfiles. Иначе у него
-            // совпадает global_offset со следующим файлом, и std::set молча
-            // отбрасывал следующий (настоящий) файл -- его данные нигде не писались.
-            if (file.length == 0) {
-                std::ofstream(file_path, std::ios::binary | std::ios::app);
-                continue;
-            }
-            // make torfile
-            auto tf = std::make_unique<TorFile>();
-#ifdef USING_SFILE
-            tf->descriptor = SFile(file_path, SFILE_READ | SFILE_WRITE);
-            if(!tf->descriptor.is_open()){
-                spdlog::error("Cant open file {}", file_path.string());
-                throw std::runtime_error("Cant open file");
-            }
-#else
-            spdlog::debug("Creating file {}", file_path.string());
-            tf->descriptor =
-                std::fstream(file_path, std::ios::in | std::ios::out | std::ios::binary |
-                                            std::ios::trunc);
-            if(!tf->descriptor.open()){
-                spdlog::error("Cant open file {}", file_path.string());
-                throw std::runtime_error("Cant open file");
-            }
-
-#endif
-            if (!files_built) {
-                fs::resize_file(file_path, file.length);
-            }
-            tf->global_offset = offset;
-            tf->path = file_path;
-            tf->size = file.length;
-            offset += file.length;
-
-            torfiles.emplace(std::move(tf));
-        }
-
-        return;
-    }
-    // single-file
-    {
-        const std::string &n = torrent.info.name;
-        if (n.empty() || n == "." || n == ".." ||
-            n.find_first_of("/\\") != std::string::npos || fs::path(n).is_absolute()) {
-            throw std::runtime_error("unsafe torrent name: " + n);
+    std::vector<uint8_t> data;
+    size_t verified = 0, invalidated = 0;
+    for (size_t i = 0; i < pieces.size(); ++i) {
+        auto &piece = pieces[i];
+        data.resize(piece.total_size);
+        const auto offset = static_cast<uint64_t>(i) * torrent.info.piece_length;
+        if (read_range(offset, data.data(), data.size(), true) && sha1(data) == torrent.info.pieces[i]) {
+            piece.state = PieceStatus::State::Done;
+            piece.downloaded = piece.total_size;
+            ++verified;
+        } else if (hint && (*hint)[i]) {
+            ++invalidated;
         }
     }
-    fs::path file_path = where / torrent.info.name;
-    auto tf = std::make_unique<TorFile>();
-#ifdef USING_SFILE
-    tf->descriptor = SFile(file_path, SFILE_READ | SFILE_WRITE);
-#else
-    spdlog::debug("Creating file {}", file_path.string());
-    tf->descriptor = std::fstream(file_path, std::ios::in | std::ios::out |
-                                                 std::ios::binary | std::ios::trunc);
-#endif
-    if (!files_built) {
-        fs::resize_file(file_path, torrent.info.length);
-    }
-    tf->global_offset = 0;
-    tf->path = file_path;
-    tf->size = torrent.info.length;
-    torfiles.emplace(std::move(tf));
-}
-
-// --- try_save
-bool TorrentState::try_save(fs::path filename,
-                            const std::set<Peer, PeerComparer> &peers) {
-    (void)peers;
-    const fs::path target =
-        filename == fs::path() ? fs::path(torrent.info_hash + ".state") : filename;
-    // Пишем во временный файл и переименовываем: обрыв посреди записи больше не
-    // оставляет обрезанный .state.
-    fs::path tmp = target;
-    tmp += ".tmp";
-    {
-        std::ofstream file(tmp, std::ios::binary | std::ios::trunc);
-        if (!file) {
-            spdlog::error("Cannot save Torrent State to file! Aborting");
-            return false;
-        }
-        file.write(reinterpret_cast<const char *>(&files_built), sizeof(bool));
-        size_t pieces_count = pieces.size();
-        file.write(reinterpret_cast<const char *>(&pieces_count), sizeof(size_t));
-        for (auto &i : pieces) {
-            // Сохраняем только Done. Всё остальное (Missing, Downloading,
-            // Verifying) после рестарта -- Missing, частичные буферы не пишем.
-            // Раньше для Downloading писался размер буфера без самих данных, и
-            // try_load читал дальше мусор, сдвигая все следующие записи.
-            const bool done = i.state == PieceStatus::State::Done;
-            PieceStatus::State save_state =
-                done ? PieceStatus::State::Done : PieceStatus::State::Missing;
-            size_t size = 0;
-            uint32_t downloaded_bytes = done ? i.downloaded : 0;
-            file.write(reinterpret_cast<const char *>(&save_state),
-                       sizeof(PieceStatus::State));
-            file.write(reinterpret_cast<const char *>(&size), sizeof(size_t));
-            file.write(reinterpret_cast<const char *>(&downloaded_bytes), sizeof(uint32_t));
-            file.write(reinterpret_cast<const char *>(&i.total_size), sizeof(uint32_t));
-        }
-        file.flush();
-        if (!file) {
-            spdlog::error("Failed to write state file {}", tmp.string());
-            return false;
-        }
-    }
-    std::error_code ec;
-    fs::rename(tmp, target, ec);
-    if (ec) {
-        spdlog::error("Failed to replace state file: {}", ec.message());
-        return false;
-    }
-    return true;
-}
-
-bool TorrentState::try_load(fs::path filepath, std::set<Peer, PeerComparer> &peers) {
-    (void)peers;
-    return try_load(std::move(filepath));
-}
-
-bool TorrentState::try_load(fs::path filepath) {
-    std::ifstream file(filepath, std::ios::binary);
-    if (!file) {
-        spdlog::error("Cannot open file {}", filepath.string());
-        return false;
-    }
-    bool built = false;
-    size_t pieces_count = 0;
-    file.read(reinterpret_cast<char *>(&built), sizeof(bool));
-    file.read(reinterpret_cast<char *>(&pieces_count), sizeof(size_t));
-    // Раньше размер и содержимое никак не проверялись: состояние от другого
-    // торрента / битый файл давали произвольный pieces.resize() и мусорные куски.
-    if (!file || pieces_count != pieces.size()) {
-        spdlog::error("State file does not match this torrent ({} pieces vs {})",
-                      pieces_count, pieces.size());
-        return false;
-    }
-
-    // Сначала читаем и проверяем всё, и только потом применяем.
-    std::vector<bool> done(pieces_count, false);
-    for (size_t i = 0; i < pieces_count; i++) {
-        PieceStatus::State st;
-        size_t size = 0;
-        uint32_t downloaded_bytes = 0, total = 0;
-        file.read(reinterpret_cast<char *>(&st), sizeof(PieceStatus::State));
-        file.read(reinterpret_cast<char *>(&size), sizeof(size_t));
-        // старые файлы могли хранить данные куска -- пропускаем
-        if (size > pieces[i].total_size) {
-            spdlog::error("State file is corrupted (piece {})", i);
-            return false;
-        }
-        if (size > 0) {
-            file.seekg(static_cast<std::streamoff>(size), std::ios::cur);
-        }
-        file.read(reinterpret_cast<char *>(&downloaded_bytes), sizeof(uint32_t));
-        file.read(reinterpret_cast<char *>(&total), sizeof(uint32_t));
-        if (!file || static_cast<uint8_t>(st) > static_cast<uint8_t>(PieceStatus::State::Verifying)) {
-            spdlog::error("State file is corrupted (piece {})", i);
-            return false;
-        }
-        done[i] = st == PieceStatus::State::Done && total == pieces[i].total_size &&
-                  downloaded_bytes == pieces[i].total_size;
-    }
-
-    files_built = built;
-    for (size_t i = 0; i < pieces_count; i++) {
-        pieces[i].buffer.clear();
-        pieces[i].owner = nullptr;
-        pieces[i].state = done[i] ? PieceStatus::State::Done : PieceStatus::State::Missing;
-        pieces[i].downloaded = done[i] ? pieces[i].total_size : 0;
-    }
-    return true;
+    spdlog::info("Verified {} of {} pieces on disk ({} saved pieces did not match)",
+                 verified, pieces.size(), invalidated);
 }
 
 // --- get_piece_by_index
 bool TorrentState::read_range(uint64_t offset, uint8_t *out, size_t len) const {
+    return read_range(offset, out, len, false);
+}
+
+bool TorrentState::read_range(uint64_t offset, uint8_t *out, size_t len, bool existing_only) const {
+    if (offset > torrent.total_length || len > torrent.total_length - offset)
+        return false;
+    if (len == 0)
+        return true;
     // первый файл с global_offset > offset, нам нужен предыдущий
     auto it = torfiles.upper_bound(offset);
     if (it == torfiles.begin())
@@ -550,6 +607,8 @@ bool TorrentState::read_range(uint64_t offset, uint8_t *out, size_t len) const {
             return false; // дыра в раскладке (не должно быть)
         const uint64_t file_off = offset - tf.global_offset;
         const size_t n = static_cast<size_t>(std::min<uint64_t>(len, tf.size - file_off));
+        if (existing_only && (file_off >= tf.existing_size || n > tf.existing_size - file_off))
+            return false;
         if (!tf.descriptor.read(reinterpret_cast<char *>(out), n, file_off))
             return false;
         offset += n;
@@ -561,6 +620,10 @@ bool TorrentState::read_range(uint64_t offset, uint8_t *out, size_t len) const {
 }
 
 bool TorrentState::write_range(uint64_t offset, const uint8_t *data, size_t len) {
+    if (offset > torrent.total_length || len > torrent.total_length - offset)
+        return false;
+    if (len == 0)
+        return true;
     auto it = torfiles.upper_bound(offset);
     if (it == torfiles.begin())
         return false;
@@ -630,17 +693,6 @@ void TorrentState::clear_downloading_pieces() {
             i.buffer.clear();
             i.downloaded = 0;
         }
-    }
-}
-
-void TorrentState::set_descriptors_to_readonly() {
-    for (auto &i : torfiles) {
-#ifdef USING_SFILE
-        i->descriptor.change_mode(SFILE_READ);
-#else
-        i->descriptor.close();
-        i->descriptor = std::ifstream(i->path, std::ios::binary);
-#endif
     }
 }
 

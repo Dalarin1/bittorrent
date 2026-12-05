@@ -76,14 +76,11 @@ struct Downloader {
         // сохраняем стейт в конце при выходе из функции
         defer({
             try {
-                ts.try_save(fs::path(ts.torrent.info_hash + ".state"), peer_list);
+                ts.try_save();
             } catch (const std::exception &e) {
                 spdlog::error("Failed to save state: {}", e.what());
             }
         });
-
-        defer({ 
-            ts.set_descriptors_to_readonly(); });
 
         defer({
             finished = true;
@@ -201,7 +198,7 @@ struct Downloader {
                                     .count();
             if (save_elapsed > 10) {
                 try {
-                    ts.try_save(fs::path(ts.torrent.info_hash + ".state"), peer_list);
+                    ts.try_save();
                 } catch (const std::exception &e) {
                     spdlog::error("Failed to save state: {}", e.what());
                 }
@@ -383,7 +380,7 @@ struct Downloader {
         const auto &d = resp.get_dict();
         auto fail = d.find("failure reason");
         if (fail != d.end()) {
-            throw std::runtime_error("tracker refused: " + fail->second.get_str());
+            throw std::runtime_error("Tracker refused the announce");
         }
         return resp;
     }

@@ -11,7 +11,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install build dependencies
-        run: sudo apt-get update && sudo apt-get install -y cmake g++ libssl-dev python3
+        run: sudo apt-get update && sudo apt-get install -y cmake g++ libssl-dev openssl python3
       - name: Configure
         run: cmake -S . -B build -DBITTORRENT_SANITIZERS=${{ matrix.sanitizers }}
       - name: Build and test

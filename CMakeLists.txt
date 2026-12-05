@@ -53,6 +53,11 @@ if(BUILD_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
             "$<TARGET_FILE:main>")
     set_tests_properties(bittorrent.metainfo PROPERTIES TIMEOUT 20)
 
+    add_test(NAME bittorrent.layout
+        COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/test_layout.py"
+            "$<TARGET_FILE:main>")
+    set_tests_properties(bittorrent.layout PROPERTIES TIMEOUT 20)
+
     add_test(NAME bittorrent.race COMMAND race_test)
     set_tests_properties(bittorrent.race PROPERTIES TIMEOUT 5)
 
@@ -63,10 +68,12 @@ if(BUILD_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
         set_tests_properties(bittorrent.${test} PROPERTIES TIMEOUT 15)
     endforeach()
 
-    foreach(mode IN ITEMS split chunked)
+    find_program(OPENSSL_TEST_EXECUTABLE openssl REQUIRED)
+    foreach(mode IN ITEMS split length chunked short_length short_chunk conflicting long_header long_body
+                          tls_trusted tls_untrusted tls_wrong_name)
         add_test(NAME bittorrent.http.${mode}
             COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/run_fixture.py"
-                "${mode}" "$<TARGET_FILE:test_http>")
+                "${mode}" "$<TARGET_FILE:test_http>" "${OPENSSL_TEST_EXECUTABLE}")
         set_tests_properties(bittorrent.http.${mode} PROPERTIES TIMEOUT 15)
     endforeach()
 endif()

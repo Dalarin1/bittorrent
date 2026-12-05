@@ -14,6 +14,7 @@ int main(int argc, char **argv) {
 
     tcp::endpoint listen(tcp::v4(), 6888);
     bool seed = true;
+    StorageOptions storage;
     
 
     fs::path torrent = fs::current_path() / "test" /
@@ -27,6 +28,12 @@ int main(int argc, char **argv) {
         }
         if (arg == "--no-seed") { // выйти сразу после скачивания
             seed = false;
+        }
+        if (arg == "--reuse-files") {
+            storage.reuse_existing = true;
+        }
+        if (arg == "--legacy-layout") {
+            storage.legacy_layout = true;
         }
         if (arg == "--listen") {
             if (++i >= argc) {
@@ -76,5 +83,11 @@ int main(int argc, char **argv) {
 
     App app(listen);
     app.seed = seed;
-    app.add_torrent(*metadata, dest_folder);
+    try {
+        app.add_torrent(*metadata, dest_folder, storage);
+    } catch (const std::exception &error) {
+        spdlog::error("{}", error.what());
+        app.stop_all();
+        return 2;
+    }
 }
