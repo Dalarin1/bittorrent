@@ -14,8 +14,7 @@ int main(int argc, char **argv) {
     
 
     fs::path torrent = fs::current_path() / "test" /
-                       fs::path("Высокая кухня - Похлебкин В. В. - ЧАЙ [2007, PDF, RUS] "
-                                "[rutracker-605222].torrent");
+                       fs::path("tea.torrent");
     fs::path dest_folder = fs::current_path();
     for (int i = 1; i < argc; i++) {
         std::string arg(argv[i]);

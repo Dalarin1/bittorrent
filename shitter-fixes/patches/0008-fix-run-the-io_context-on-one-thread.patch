@@ -1,0 +1,32 @@
+From a4abb99a44bf03edcfe8525407d5f973aa16b1e7 Mon Sep 17 00:00:00 2001
+From: "Claude (patches)" <noreply@example.com>
+Date: Wed, 11 Nov 2026 11:25:12 +0000
+Subject: [PATCH 08/11] fix: run the io_context on one thread
+
+With THREAD_COUNT=4 and no strands, connected_peers, peer_list, peer_handles,
+piece states and the DHT routing table were accessed concurrently without
+synchronisation. The workload is network-bound, so one thread is enough.
+---
+ include/boss.hpp | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/include/boss.hpp b/include/boss.hpp
+index d1035f1..1d94443 100644
+--- a/include/boss.hpp
++++ b/include/boss.hpp
+@@ -10,7 +10,11 @@
+ #include "async.hpp"
+ #include "defer.hpp"
+ 
+-#define THREAD_COUNT 4
++// Один рабочий поток. При нескольких потоках ctx.run() без strand'ов все
++// std::set / std::list / состояния кусков (connected_peers, peer_list, peer_handles,
++// pieces[i].state, DHT-таблица...) читались и менялись одновременно без защиты.
++// Узкое место здесь сеть, а не CPU, так что выигрыша от потоков почти нет.
++#define THREAD_COUNT 1
+ 
+ struct PeerHandle {
+     Peer peer;
+-- 
+2.43.0
+

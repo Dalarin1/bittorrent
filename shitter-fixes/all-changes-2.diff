@@ -1,0 +1,2301 @@
+diff --git a/include/async.cpp b/include/async.cpp
+index 0d08d24..6a0cb52 100644
+--- a/include/async.cpp
++++ b/include/async.cpp
+@@ -1,38 +1,44 @@
+ #include <chrono>
+ #include "async.hpp"
+ #include "defer.hpp"
+-#include <asio/experimental/awaitable_operators.hpp>
++#include "race.hpp"
+ 
+-using namespace asio::experimental::awaitable_operators;
+ using namespace std::chrono_literals;
+ 
+ // Пир может молчать долго (особенно если он нас choke'нул): keep-alive по
+-// спецификации приходит раз в ~2 минуты. Раньше тут было 3 секунды, из-за чего
+-// почти любое соединение рвалось, не успев начать раздачу.
++// спецификации приходит раз в ~2 минуты.
+ static constexpr auto PEER_IDLE_TIMEOUT = 180s;
+ // Без этих таймаутов мёртвый пир из списка трекера держит слот минуты
+ // (системный таймаут connect: ~2 мин на Linux, ~21 с на Windows).
+ static constexpr auto CONNECT_TIMEOUT = 10s;
+ static constexpr auto HANDSHAKE_TIMEOUT = 15s;
+-// Верхняя граница длины сообщения от пира. Раньше длина не проверялась вообще:
+-// пир мог прислать 0xFFFFFFFF и заставить нас выделить 4 ГБ.
++// Верхняя граница длины сообщения от пира (пир мог прислать 0xFFFFFFFF и заставить
++// нас выделить 4 ГБ).
+ static constexpr uint32_t MAX_PEER_MESSAGE = 4 * 1024 * 1024;
++// Отдача: самый большой блок, который мы согласны отдать за один Request
++static constexpr uint32_t MAX_REQUEST_LEN = 128 * 1024;
++// Сколько неотправленных данных можно накопить для одного пира. Нормальный пир
++// держит ~250 запросов по 16 КиБ (4 МиБ); больше -- значит нас заливают запросами.
++static constexpr size_t MAX_UPLOAD_QUEUE = 32 * 1024 * 1024;
++// Мы сами шлём keep-alive, если ничего не писали столько времени
++static constexpr auto KEEPALIVE_EVERY = 90s;
++// Соединение, где ни нам, ни пиру ничего не нужно, закрываем через это время
++static constexpr auto USELESS_AFTER = 60s;
++
++// ───────────────────────────── AsyncConn ─────────────────────────────
+ 
+ awaitable<AsyncConn> AsyncConn::connect(asio::io_context &ctx, Peer peer) {
+     AsyncConn c(ctx);
+     asio::ip::tcp::endpoint ep(asio::ip::address_v4(peer.ntohl_ip()), peer.port);
+ 
+-    auto timer = asio::steady_timer(co_await asio::this_coro::executor);
+-    timer.expires_after(CONNECT_TIMEOUT);
+-
+-    auto result = co_await ([&]() -> awaitable<bool> {
+-        co_await c.sock.async_connect(ep, asio::use_awaitable);
+-        co_return true;
+-    }() || [&]() -> awaitable<bool> {
+-        co_await timer.async_wait(asio::use_awaitable);
+-        co_return false;
+-    }());
+-    if (result.index() == 1) {
++    // with_timeout пробрасывает ошибку подключения сразу (отказ, недоступна сеть), а не
++    // после истечения таймера
++    const bool connected = co_await race::with_timeout(
++        [&]() -> awaitable<void> {
++            co_await c.sock.async_connect(ep, asio::use_awaitable);
++        }(),
++        CONNECT_TIMEOUT);
++    if (!connected) {
+         throw std::runtime_error("connect timeout");
+     }
+ 
+@@ -56,64 +62,17 @@ awaitable<void> AsyncConn::recv_into(void *buf, uint64_t size) {
+     co_await asio::async_read(sock, asio::buffer(buf, size), asio::use_awaitable);
+ }
+ 
+-awaitable<std::shared_ptr<PeerConn2>> PeerConn2::create(asio::io_context &ioc, Peer p,
+-                                                        TorrentState &ts) {
+-    if (ts.is_done()) {
+-        throw std::runtime_error("TorrentState is done, abort connection");
+-    }
+-    auto c = std::make_shared<PeerConn2>(
+-        PeerConn2{p, co_await AsyncConn::connect(ioc, p), ts});
+-    co_return c;
+-}
+-
+-awaitable<bool> PeerConn2::do_handshake() {
+-    // отправляем
+-    std::string hs;
+-    hs.reserve(68);
+-    hs += static_cast<char>(19);
+-    hs += "BitTorrent protocol";
+-    hs += std::string(8, '\0');
+-
+-    // if DHT
+-    // reserved-байты -- это hs[20..27]; hs[0..19] это длина + "BitTorrent protocol".
+-    // Раньше тут было hs[7] / hs[4], то есть портилась строка протокола и
+-    // хендшейк отвергался бы всеми пирами.
+-#ifdef DHT_ENABLED
+-    hs[20 + 7] |= 0x01; // BEP 5: DHT
+-#endif
+-    // if FPEX
+-#ifdef PEX_ENABLED
+-    hs[20 + 5] |= 0x10; // BEP 10: extension protocol (нужен для PEX)
+-#endif
+-
+-    for (int i = 0; i < 20; i++)
+-        hs += static_cast<char>(torrent_state.torrent.info_hash_raw[i]);
+-    hs += torrent_state.client_id;
+-    co_await conn.send(hs);
+-
+-    // получаем
+-    auto resp = co_await conn.recv_exact(68);
+-
+-    if (resp[0] != 19)
+-        co_return false;
+-    if (std::string(resp.begin() + 1, resp.begin() + 20) != "BitTorrent protocol")
+-        co_return false;
+-#ifdef DHT_ENABLE
+-    // check if resp.reserved[7] & 0x01 == 1
+-#endif
+-#ifdef PEX_ENABLE
+-    // check if resp.reserved[7] & 0x04 == 1
+-#endif
+-    for (int i = 0; i < 20; i++)
+-        if (resp[28 + i] != torrent_state.torrent.info_hash_raw[i])
+-            co_return false;
++// ───────────────────────────── разбор сообщений ─────────────────────────────
+ 
+-    co_return true;
++static uint32_t read_be32(const uint8_t *p) {
++    uint32_t v;
++    std::memcpy(&v, p, 4);
++    return ntohl(v);
+ }
+ 
+-awaitable<Message> PeerConn2::recv_message() {
++awaitable<Message> read_wire_message(AsyncConn &conn, const std::string &tag) {
+     auto buf4 = co_await conn.recv_exact(4);
+-    uint32_t len = ntohl(*reinterpret_cast<uint32_t *>(buf4.data()));
++    const uint32_t len = read_be32(buf4.data());
+ 
+     Message msg;
+     msg.length = len;
+@@ -121,7 +80,6 @@ awaitable<Message> PeerConn2::recv_message() {
+     if (len > MAX_PEER_MESSAGE) {
+         throw std::runtime_error("peer message too large: " + std::to_string(len));
+     }
+-
+     if (len == 0) {
+         msg.type = MessageType::KeepAlive;
+         co_return msg;
+@@ -129,139 +87,319 @@ awaitable<Message> PeerConn2::recv_message() {
+ 
+     uint8_t id;
+     co_await conn.recv_into(&id, 1);
+-    msg.type = (MessageType)id;
++    msg.type = static_cast<MessageType>(id);
+ 
+-    if (msg.type == MessageType::Choke || msg.type == MessageType::Unchoke ||
+-        msg.type == MessageType::Interested || msg.type == MessageType::Not_Interested) {
++    switch (msg.type) {
++    case MessageType::Choke:
++    case MessageType::Unchoke:
++    case MessageType::Interested:
++    case MessageType::Not_Interested:
+         if (len != 1) {
+             throw std::runtime_error("malformed choke/interested message");
+         }
+-        spdlog::debug("[{}] Recv id={}", peer.str(), (int)msg.type);
++        spdlog::debug("[{}] Recv id={}", tag, (int)msg.type);
+         co_return msg;
+-    }
+ 
+-    if (msg.type == MessageType::Have) {
++    case MessageType::Have: {
+         if (len != 5) {
+             throw std::runtime_error("malformed have message");
+         }
+-        uint32_t b;
+-        co_await conn.recv_into(&b, 4);
+-        msg.index = ntohl(b);
+-
+-        spdlog::debug("[{}] Recv Have piece={}", peer.str(), msg.index);
++        auto b = co_await conn.recv_exact(4);
++        msg.index = read_be32(b.data());
++        spdlog::debug("[{}] Recv Have piece={}", tag, msg.index);
+         co_return msg;
+     }
+ 
+-    if (msg.type == MessageType::Bitfield) {
+-        msg.data = co_await conn.recv_exact(msg.length - 1);
+-        spdlog::debug("[{}] Recv Bitfield ({} bytes)", peer.str(), msg.data.size());
++    case MessageType::Bitfield:
++        msg.data = co_await conn.recv_exact(len - 1);
++        spdlog::debug("[{}] Recv Bitfield ({} bytes)", tag, msg.data.size());
++        co_return msg;
++
++    case MessageType::Request:
++    case MessageType::Cancel: {
++        if (len != 13) {
++            throw std::runtime_error("malformed request/cancel message");
++        }
++        auto b = co_await conn.recv_exact(12);
++        msg.index = read_be32(b.data());
++        msg.begin = read_be32(b.data() + 4);
++        msg.length = read_be32(b.data() + 8); // для Request/Cancel -- запрошенная длина
++        spdlog::debug("[{}] Recv {} index={} begin={} length={}", tag,
++                      msg.type == MessageType::Request ? "Request" : "Cancel", msg.index,
++                      msg.begin, msg.length);
+         co_return msg;
+     }
+ 
+-    if (msg.type == MessageType::Piece) {
++    case MessageType::Piece: {
+         if (len < 9) { // иначе len - 9 уходит в ~4 миллиарда
+             throw std::runtime_error("malformed piece message");
+         }
+-        uint32_t idx, beg;
+-        co_await conn.recv_into(&idx, 4);
+-        co_await conn.recv_into(&beg, 4);
+-
+-        msg.index = ntohl(idx);
+-        msg.begin = ntohl(beg);
+-        msg.data = co_await conn.recv_exact(msg.length - 9);
+-
+-        spdlog::debug("[{}] Recv Piece index={} begin={} size={}", peer.str(), msg.index,
++        auto b = co_await conn.recv_exact(8);
++        msg.index = read_be32(b.data());
++        msg.begin = read_be32(b.data() + 4);
++        msg.data = co_await conn.recv_exact(len - 9);
++        spdlog::debug("[{}] Recv Piece index={} begin={} size={}", tag, msg.index,
+                       msg.begin, msg.data.size());
+-
+         co_return msg;
+     }
+ 
+-    spdlog::debug("[{}] Recv unknown id={}, skipping {} bytes", peer.str(), (int)msg.type,
+-                  len - 1);
++    default:
++        break;
++    }
+ 
+-    co_await conn.recv_exact(msg.length - 1);
++    spdlog::debug("[{}] Recv unknown id={}, skipping {} bytes", tag, (int)msg.type,
++                  len - 1);
++    co_await conn.recv_exact(len - 1);
+     co_return msg;
+ }
+ 
+-awaitable<void> PeerConn2::send_interested() {
+-    std::string buf = u32_to_str(1);
+-    buf += static_cast<char>(2);
+-    co_await conn.send(buf);
++// ───────────────────────────── создание ─────────────────────────────
++
++awaitable<std::shared_ptr<PeerConn>> PeerConn::connect(asio::io_context &ioc, Peer p,
++                                                       TorrentState &ts, PeerHooks hooks) {
++    AsyncConn c = co_await AsyncConn::connect(ioc, p);
++    co_return std::make_shared<PeerConn>(p, std::move(c), ts, false, std::move(hooks));
++}
++
++std::shared_ptr<PeerConn> PeerConn::accepted(tcp::socket sock, Peer p, TorrentState &ts,
++                                             PeerHooks hooks) {
++    return std::make_shared<PeerConn>(p, AsyncConn::from_socket(std::move(sock)), ts, true,
++                                      std::move(hooks));
++}
++
++awaitable<bool> PeerConn::do_handshake() {
++    co_await conn.send(
++        wire::handshake(torrent_state.torrent.info_hash_raw, torrent_state.client_id));
++
++    if (incoming) {
++        // handshake пира уже прочитан и проверен Listener'ом (по нему он нашёл торрент)
++        co_return true;
++    }
++
++    auto resp = co_await conn.recv_exact(68);
++    if (!wire::handshake_protocol_ok(resp.data()))
++        co_return false;
++    if (wire::handshake_info_hash(resp.data()) != torrent_state.torrent.info_hash_raw)
++        co_return false;
++    co_return true;
++}
++
++awaitable<std::optional<Message>>
++PeerConn::recv_message_timeout(std::chrono::seconds timeout) {
++    // Обрыв соединения (EOF, reset) пробрасывается сразу. С operator|| из asio мы
++    // узнавали о нём только по таймеру, то есть через 180 секунд.
++    co_return co_await race::with_timeout(read_wire_message(conn, peer.str()), timeout);
+ }
+ 
+-awaitable<void> PeerConn2::send_not_interested() {
+-    std::string buf = u32_to_str(1);
+-    buf += static_cast<char>(3);
+-    co_await conn.send(buf);
++// ───────────────────────────── очередь отправки ─────────────────────────────
++
++void PeerConn::push_out(Out o) {
++    out_queue_bytes += o.data.size();
++    out_queue.push_back(std::move(o));
++    out_signal.cancel(); // разбудить писателя (если он спит)
+ }
+ 
+-awaitable<void> PeerConn2::send_keep_alive() {
+-    std::string buf(4, '\0');
+-    co_await conn.send(buf);
++void PeerConn::enqueue(std::string data) {
++    Out o;
++    o.data = std::move(data);
++    push_out(std::move(o));
+ }
+ 
+-awaitable<void> PeerConn2::send_request(uint32_t index, uint32_t begin, uint32_t length) {
+-    spdlog::debug("[{}] Requesting piece {} at {}, length = {}", peer.str(), index, begin,
+-                  length);
+-    std::string req = u32_to_str(13);
+-    req += static_cast<char>(6);
+-    req += u32_to_str(index);
+-    req += u32_to_str(begin);
+-    req += u32_to_str(length);
+-    co_await conn.send(req);
++void PeerConn::set_choking(bool choke) {
++    if (choke == am_choking)
++        return;
++    am_choking = choke;
++    if (choke) {
++        // По протоколу choke отменяет все запросы пира: неотправленные блоки не шлём.
++        for (auto it = out_queue.begin(); it != out_queue.end();) {
++            if (it->is_piece) {
++                out_queue_bytes -= it->data.size();
++                it = out_queue.erase(it);
++            } else {
++                ++it;
++            }
++        }
++        enqueue(wire::choke());
++    } else {
++        enqueue(wire::unchoke());
++    }
++    spdlog::info("[{}] {} peer", peer.str(), choke ? "Choking" : "Unchoking");
+ }
+ 
+-awaitable<void> PeerConn2::send_bitfield() {
+-    size_t num_pieces = torrent_state.torrent.info.pieces.size();
+-    size_t num_bytes = (num_pieces + 7) / 8;
+-    std::string payload(num_bytes, '\0');
+-    std::string msg = u32_to_str(1 + num_bytes);
+-    msg += static_cast<char>(5);
+-    msg += payload;
+-    co_await conn.send(msg);
++void PeerConn::cancel_queued(uint32_t index, uint32_t begin, uint32_t length) {
++    for (auto it = out_queue.begin(); it != out_queue.end(); ++it) {
++        if (it->is_piece && it->index == index && it->begin == begin &&
++            it->length == length) {
++            out_queue_bytes -= it->data.size();
++            out_queue.erase(it);
++            return;
++        }
++    }
+ }
+ 
+-awaitable<void> PeerConn2::send_have(uint32_t index) {
+-    std::string payload;
+-    payload += u32_to_str(5);
+-    payload += static_cast<char>(4);
+-    payload += u32_to_str(index);
+-    co_await conn.send(payload);
++awaitable<void> PeerConn::writer() {
++    auto cs = co_await asio::this_coro::cancellation_state;
++    for (;;) {
++        while (out_queue.empty()) {
++            out_signal.expires_at(asio::steady_timer::time_point::max());
++            asio::error_code ec;
++            co_await out_signal.async_wait(asio::redirect_error(asio::use_awaitable, ec));
++            // ec == operation_aborted -- это и наш "проснись" (enqueue), и отмена
++            // всей группы корутин; отличаем по состоянию отмены.
++            if (cs.cancelled() != asio::cancellation_type::none)
++                co_return;
++        }
++        Out o = std::move(out_queue.front());
++        out_queue.pop_front();
++        out_queue_bytes -= o.data.size();
++
++        co_await conn.send(o.data);
++        last_write = std::chrono::steady_clock::now();
++        if (o.is_piece) {
++            uploaded_to_peer += o.length;
++            torrent_state.uploaded_bytes += o.length;
++        }
++    }
+ }
+ 
+-awaitable<void> PeerConn2::send_unchoke() {
+-    std::string buf = u32_to_str(1);
+-    buf += static_cast<char>(1);
+-    co_await conn.send(buf);
++awaitable<void> PeerConn::housekeeper() {
++    asio::steady_timer t(co_await asio::this_coro::executor);
++    for (;;) {
++        t.expires_after(5s);
++        co_await t.async_wait(asio::use_awaitable);
++        const auto now = std::chrono::steady_clock::now();
++
++        if (out_queue.empty() && now - last_write > KEEPALIVE_EVERY) {
++            enqueue(wire::keep_alive());
++        }
++
++        // Если мы простаиваем, а у пира появилось что-то нужное (кусок освободили:
++        // другой пир отвалился/choke'нул нас/кусок завис), сами просим. Иначе
++        // простаивающее соединение узнает об этом только по входящему событию.
++        if (current_piece < 0 && !torrent_state.is_done() && !bitfield.empty()) {
++            const size_t n = std::min(bitfield.size(), torrent_state.pieces.size());
++            bool wants = false;
++            for (size_t i = 0; i < n && !wants; i++) {
++                wants = bitfield[i] && torrent_state.pieces[i].state == PieceStatus::State::Missing;
++            }
++            if (wants) {
++                downloaded_all_what_can = false;
++                if (!am_interested) {
++                    am_interested = true;
++                    send_interested();
++                }
++                try_request();
++            }
++        }
++
++        // Ни нам от пира, ни ему от нас ничего не нужно -- не держим слот.
++        const bool useless =
++            !peer_interested && (torrent_state.is_done() || downloaded_all_what_can);
++        if (useless && now - opened_at > USELESS_AFTER) {
++            spdlog::info("[{}] Nothing to exchange, closing", peer.str());
++            nothing_to_do = true;
++            co_return;
++        }
++    }
+ }
+ 
+-void PeerConn2::release_current_piece() {
++// ───────────────────────────── состояние ─────────────────────────────
++
++void PeerConn::release_current_piece() {
+     if (current_piece >= 0) {
+         torrent_state.release_piece(static_cast<size_t>(current_piece), this);
+         current_piece = -1;
+     }
+ }
+ 
+-awaitable<void> PeerConn2::handle_piece(const Message &msg) {
++bool PeerConn::peer_is_seed() const {
++    return !bitfield.empty() &&
++           std::all_of(bitfield.begin(), bitfield.end(), [](bool b) { return b; });
++}
++
++void PeerConn::send_bitfield_if_any() {
++    const size_t n = torrent_state.pieces.size();
++    std::string bits((n + 7) / 8, '\0');
++    bool any = false;
++    for (size_t i = 0; i < n; i++) {
++        std::lock_guard<std::mutex> lock(torrent_state.pieces[i].mut);
++        if (torrent_state.pieces[i].state == PieceStatus::State::Done) {
++            bits[i / 8] |= static_cast<char>(0x80 >> (i % 8));
++            any = true;
++        }
++    }
++    // Пустой bitfield слать не обязательно (BEP 3)
++    if (any) {
++        enqueue(wire::bitfield(bits));
++    }
++}
++
++void PeerConn::on_exit() {
++    release_current_piece();
++    out_queue.clear();
++    out_queue_bytes = 0;
++    if (opened && hooks.on_close) {
++        hooks.on_close(*this);
++    }
++}
++
++bool PeerConn::request_next_piece() {
++    if (current_piece >= 0) {
++        return true; // уже что-то качаем у этого пира, не дублируем запросы
++    }
++    // выбор и пометка Downloading -- одним атомарным действием
++    int piece_idx = torrent_state.claim_next_missing_piece(bitfield, this);
++    if (piece_idx < 0) {
++        return false; // нечего качать у этого пира
++    }
++    current_piece = piece_idx;
++    const uint32_t total = torrent_state.pieces[piece_idx].total_size;
++    // TODO (следующий шаг): скользящее окно запросов вместо "весь кусок сразу"
++    for (uint32_t off = 0; off < total; off += wire::BLOCK_SIZE) {
++        enqueue(wire::request(piece_idx, off, std::min(wire::BLOCK_SIZE, total - off)));
++    }
++    return true;
++}
++
++// Просим следующий кусок. Если у пира для нас ничего нет -- снимаем интерес.
++void PeerConn::try_request() {
++    if (peer_choking || torrent_state.is_done())
++        return;
++    if (request_next_piece()) {
++        downloaded_all_what_can = false;
++        if (!am_interested) {
++            am_interested = true;
++            send_interested();
++        }
++        return;
++    }
++    downloaded_all_what_can = true;
++    if (am_interested) {
++        am_interested = false;
++        enqueue(wire::not_interested());
++    }
++}
++
++// ───────────────────────────── скачивание ─────────────────────────────
++
++void PeerConn::handle_piece(const Message &msg) {
+     if (msg.index >= torrent_state.pieces.size()) {
+-        co_return;
++        return;
+     }
+     bool piece_complete = false;
+     std::vector<uint8_t> completed_buffer;
+     {
+-        // TODO заменить TorrentState::pieces_mutex на отдельный мьютекс для каждого
+-        // куска, ибо ваще
+         std::lock_guard<std::mutex> lock(torrent_state.pieces[msg.index].mut);
+         auto &piece = torrent_state.pieces[msg.index];
+         // принимаем блоки только для куска, который качаем именно мы
+         if (piece.state != PieceStatus::State::Downloading || piece.owner != this) {
+-            co_return;
++            return;
+         }
+         if (piece.buffer.empty()) {
+             piece.buffer.resize(piece.total_size);
+         }
+         if (msg.data.size() + msg.begin > piece.buffer.size()) {
+-            co_return;
++            return;
+         }
+ 
+         std::copy(msg.data.begin(), msg.data.end(), piece.buffer.data() + msg.begin);
+@@ -276,125 +414,94 @@ awaitable<void> PeerConn2::handle_piece(const Message &msg) {
+         }
+     }
+     if (!piece_complete) {
+-        co_return;
++        return;
+     }
+ 
+-    std::string hashsum = sha1(completed_buffer);
+-    if (hashsum != torrent_state.torrent.info.pieces.at(msg.index)) {
+-        spdlog::error("[{}] Wrong SHA1 for piece {}", peer.str(), msg.index);
++    auto reset_piece = [&]() {
+         std::lock_guard<std::mutex> lock(torrent_state.pieces[msg.index].mut);
+         auto &piece = torrent_state.pieces[msg.index];
+         piece.state = PieceStatus::State::Missing;
+         piece.owner = nullptr;
+         piece.downloaded = 0;
+-        co_return;
+-    }
+-
+-    size_t global_offset = msg.index * torrent_state.torrent.info.piece_length;
+-    size_t remain = completed_buffer.size();
+-    size_t buf_offset = 0;
+-
+-    auto it = torrent_state.torfiles.lower_bound(global_offset);
+-    if (it != torrent_state.torfiles.begin())
+-        --it;
+-    while (remain > 0 && it != torrent_state.torfiles.end()) {
+-        TorFile &tf = **it;
+-        size_t file_offset = global_offset - tf.global_offset;
+-        size_t to_write = std::min(remain, tf.size - file_offset);
+-
+-        spdlog::debug("[{}] Writing {} bytes in {}, pos: {}", peer.str(), to_write,
+-                      tf.path.string(), file_offset);
+-#ifdef USING_SFILE
+-        // Результат write() раньше игнорировался: при нехватке места / частичной
+-        // записи кусок всё равно помечался Done и в файле оставалась дыра.
+-        if (to_write > 0 &&
+-            !tf.descriptor.write(
+-                reinterpret_cast<const char *>(completed_buffer.data() + buf_offset),
+-                to_write, file_offset)) {
+-            spdlog::error("[{}] Disk write failed for piece {} ({})", peer.str(),
+-                          msg.index, tf.path.string());
+-            {
+-                std::lock_guard<std::mutex> lock(torrent_state.pieces[msg.index].mut);
+-                auto &piece = torrent_state.pieces[msg.index];
+-                piece.state = PieceStatus::State::Missing;
+-                piece.owner = nullptr;
+-                piece.downloaded = 0;
+-            }
+-            throw std::runtime_error("disk write failed");
+-        }
+-#else
+-        {
+-            std::lock_guard<std::mutex> flock(tf.mut); // мьютекс только на этот файл
+-
+-            tf.descriptor.seekp(file_offset, std::ios::beg);
+-            tf.descriptor.write(
+-                reinterpret_cast<const char *>(completed_buffer.data() + buf_offset),
+-                to_write);
+-            tf.descriptor.flush();
+-        }
++    };
+ 
+-#endif
++    std::string hashsum = sha1(completed_buffer);
++    if (hashsum != torrent_state.torrent.info.pieces.at(msg.index)) {
++        spdlog::error("[{}] Wrong SHA1 for piece {}", peer.str(), msg.index);
++        reset_piece();
++        return;
++    }
+ 
+-        remain -= to_write;
+-        buf_offset += to_write;
+-        global_offset += to_write;
+-        it++;
++    const uint64_t global_offset =
++        static_cast<uint64_t>(msg.index) * torrent_state.torrent.info.piece_length;
++    // Результат записи нельзя игнорировать: при нехватке места / частичной записи
++    // кусок всё равно был бы помечен Done и в файле осталась бы дыра.
++    if (!torrent_state.write_range(global_offset, completed_buffer.data(),
++                                   completed_buffer.size())) {
++        spdlog::error("[{}] Disk write failed for piece {}", peer.str(), msg.index);
++        reset_piece();
++        throw std::runtime_error("disk write failed");
+     }
+ 
+-    // ШАГ 4: помечаем Done под pieces_mutex
+     {
+         std::lock_guard<std::mutex> lock(torrent_state.pieces[msg.index].mut);
+         torrent_state.pieces[msg.index].state = PieceStatus::State::Done;
+     }
+-    downloaded[msg.index] = true;
+-    if (downloaded == bitfield) {
+-        downloaded_all_what_can = true;
++    if (msg.index < downloaded.size()) {
++        downloaded[msg.index] = true;
++        if (downloaded == bitfield) {
++            downloaded_all_what_can = true;
++        }
+     }
+     spdlog::info("[{}] Piece {} written to disk", peer.str(), msg.index);
++    // рой разошлёт Have остальным пирам
++    if (hooks.on_piece_done) {
++        hooks.on_piece_done(*this, msg.index);
++    }
+ }
+ 
+-awaitable<std::optional<Message>>
+-PeerConn2::recv_message_timeout(std::chrono::seconds timeout) {
+-
+-    auto ex = co_await asio::this_coro::executor;
+-    auto timer = asio::steady_timer(ex);
+-    timer.expires_after(timeout);
+-
+-    using Opt = std::optional<Message>;
+-
+-    auto result = co_await ([&]() -> awaitable<Opt> {
+-        co_return co_await recv_message();
+-    }() || [&]() -> awaitable<Opt> {
+-        co_await timer.async_wait(asio::use_awaitable);
+-        co_return std::nullopt;
+-    }());
+-
+-    if (result.index() == 1)
+-        co_return std::nullopt;
+-    co_return std::move(std::get<0>(result));
+-}
+-
+-awaitable<void> PeerConn2::run() {
+-    // при любом выходе (ошибка, таймаут, отмена) отдаём недокачанный кусок обратно
+-    defer({ release_current_piece(); });
++// ───────────────────────────── отдача ─────────────────────────────
+ 
++void PeerConn::handle_request(const Message &msg) {
++    if (am_choking) {
++        return; // пир choke'нут: его запросы игнорируем (так по протоколу)
++    }
++    // Поля приходят от удалённого пира -- проверяем, иначе чтение за границами.
++    if (msg.index >= torrent_state.pieces.size() || msg.length == 0 ||
++        msg.length > MAX_REQUEST_LEN ||
++        static_cast<uint64_t>(msg.begin) + msg.length >
++            torrent_state.pieces[msg.index].total_size) {
++        throw std::runtime_error("invalid block request from peer");
++    }
+     {
+-        auto hs_timer = asio::steady_timer(co_await asio::this_coro::executor);
+-        hs_timer.expires_after(HANDSHAKE_TIMEOUT);
+-        auto hs = co_await ([&]() -> awaitable<bool> {
+-            co_return co_await do_handshake();
+-        }() || [&]() -> awaitable<bool> {
+-            co_await hs_timer.async_wait(asio::use_awaitable);
+-            co_return false;
+-        }());
+-        if (hs.index() == 1 || !std::get<0>(hs)) {
+-            spdlog::warn("[{}] Handshake failed or timed out", peer.str());
+-            co_return;
++        std::lock_guard<std::mutex> lock(torrent_state.pieces[msg.index].mut);
++        if (torrent_state.pieces[msg.index].state != PieceStatus::State::Done) {
++            return; // этого куска у нас (ещё) нет
+         }
+     }
+-    spdlog::info("[{}] Handshake OK", peer.str());
++    if (out_queue_bytes > MAX_UPLOAD_QUEUE) {
++        throw std::runtime_error("peer flooded us with requests");
++    }
+ 
+-    while (!torrent_state.is_done() || !downloaded_all_what_can) {
++    std::vector<uint8_t> block;
++    if (!torrent_state.read_block(msg.index, msg.begin, msg.length, block)) {
++        spdlog::error("[{}] Cannot read block {}:{}+{} from disk", peer.str(), msg.index,
++                      msg.begin, msg.length);
++        return;
++    }
++    Out o;
++    o.data = wire::piece(msg.index, msg.begin, block.data(), block.size());
++    o.is_piece = true;
++    o.index = msg.index;
++    o.begin = msg.begin;
++    o.length = msg.length;
++    push_out(std::move(o));
++}
++
++// ───────────────────────────── основной цикл ─────────────────────────────
++
++awaitable<void> PeerConn::reader() {
++    for (;;) {
+         auto msg_opt = co_await recv_message_timeout(PEER_IDLE_TIMEOUT);
+         if (!msg_opt) {
+             spdlog::warn("[{}] Peer idle for {}s, dropping", peer.str(),
+@@ -404,7 +511,6 @@ awaitable<void> PeerConn2::run() {
+         Message msg = std::move(*msg_opt);
+         switch (msg.type) {
+         case MessageType::KeepAlive:
+-            co_await send_keep_alive();
+             break;
+ 
+         case MessageType::Choke:
+@@ -417,18 +523,24 @@ awaitable<void> PeerConn2::run() {
+         case MessageType::Unchoke:
+             peer_choking = false;
+             spdlog::info("[{}] Unchoked", peer.str());
+-            if (am_interested) {
+-                co_await request_next_piece();
+-            } else {
+-                am_interested = true;
+-                co_await send_interested();
+-                co_await request_next_piece();
+-            }
++            try_request();
++            break;
++
++        case MessageType::Interested:
++            peer_interested = true;
++            if (hooks.on_interest)
++                hooks.on_interest(*this);
++            break;
++
++        case MessageType::Not_Interested:
++            peer_interested = false;
++            if (hooks.on_interest)
++                hooks.on_interest(*this);
+             break;
+ 
+         case MessageType::Have: {
+             // Пир мог не прислать bitfield (у него ничего не было) -- тогда
+-            // раньше Have молча игнорировался и мы никогда не узнавали о его кусках.
++            // Have надо учитывать так же.
+             const size_t total = torrent_state.pieces.size();
+             if (bitfield.size() < total) {
+                 bitfield.resize(total, false);
+@@ -443,11 +555,9 @@ awaitable<void> PeerConn2::run() {
+                     downloaded_all_what_can = false;
+                     if (!am_interested) {
+                         am_interested = true;
+-                        co_await send_interested();
+-                    }
+-                    if (!peer_choking && current_piece < 0) {
+-                        co_await request_next_piece();
++                        send_interested();
+                     }
++                    try_request();
+                 }
+             }
+             break;
+@@ -455,15 +565,14 @@ awaitable<void> PeerConn2::run() {
+ 
+         case MessageType::Bitfield: {
+             const size_t total = torrent_state.pieces.size();
+-            // Длина bitfield обязана быть ровно ceil(pieces/8). Раньше слишком
+-            // длинный bitfield приводил к чтению pieces[] за границей массива.
++            // Длина bitfield обязана быть ровно ceil(pieces/8).
+             if (msg.data.size() != (total + 7) / 8) {
+                 spdlog::warn("[{}] Bad bitfield length {} (expected {}), dropping peer",
+                              peer.str(), msg.data.size(), (total + 7) / 8);
+                 co_return;
+             }
+             bitfield.clear();
+-            downloaded.clear(); // раньше при повторном bitfield копилось старое
++            downloaded.clear();
+             bitfield.reserve(total);
+             downloaded.reserve(total);
+             for (size_t i = 0; i < total; i++) {
+@@ -477,15 +586,14 @@ awaitable<void> PeerConn2::run() {
+                 break;
+             }
+             spdlog::info("[{}] Got bitfield", peer.str());
++            downloaded_all_what_can = false;
+             // Заявляем интерес сразу, не дожидаясь unchoke: большинство клиентов
+             // вообще не снимают choke с тех, кто не interested.
+             if (!am_interested) {
+                 am_interested = true;
+-                co_await send_interested();
+-            }
+-            if (!peer_choking) {
+-                co_await request_next_piece();
++                send_interested();
+             }
++            try_request();
+             break;
+         }
+ 
+@@ -493,7 +601,9 @@ awaitable<void> PeerConn2::run() {
+             if (msg.index >= torrent_state.pieces.size()) {
+                 break; // мусорный индекс от пира
+             }
+-            co_await handle_piece(msg);
++            downloaded_from_peer += msg.data.size();
++            torrent_state.received_bytes += msg.data.size();
++            handle_piece(msg);
+ 
+             if (current_piece == static_cast<int>(msg.index)) {
+                 bool still_mine;
+@@ -509,53 +619,52 @@ awaitable<void> PeerConn2::run() {
+                     current_piece = -1;
+                 }
+             }
+-
+-            if (current_piece < 0 && !peer_choking && am_interested) {
+-                if (!co_await request_next_piece()) {
+-                    spdlog::info("Downloaded all what could from [{}]", peer.str());
+-                    downloaded_all_what_can = true;
+-                }
++            if (current_piece < 0) {
++                try_request();
+             }
+             break;
+         }
+ 
++        case MessageType::Request:
++            handle_request(msg);
++            break;
++
++        case MessageType::Cancel:
++            cancel_queued(msg.index, msg.begin, msg.length);
++            break;
++
+         default:
+             spdlog::debug("[{}] Unknown msg type={}", peer.str(), (int)msg.type);
+             break;
+         }
+     }
+-
+-    // убираем вклад этого пира из ордерера
+-    // if (!bitfield.empty()) {
+-    //     std::lock_guard lock(torrent_state.pieces_mutex);
+-    //     torrent_state.piece_orderer.remove_bitfield(bitfield);
+-    // }
+-
+-    spdlog::info("[{}] Finish", peer.str());
+ }
+ 
+-awaitable<bool> PeerConn2::request_next_piece() {
+-    if (current_piece >= 0) {
+-        co_return true; // уже что-то качаем у этого пира, не дублируем запросы
+-    }
+-    // выбор и пометка Downloading -- одним атомарным действием, иначе два потока
+-    // могли взять один и тот же кусок
+-    int piece_idx = torrent_state.claim_next_missing_piece(bitfield, this);
+-    if (piece_idx < 0) {
+-        co_return false;
+-    } // нечего качать у этого пира
+-    current_piece = piece_idx;
+-    if (torrent_state.pieces[piece_idx].total_size <= 16384) {
+-        co_await send_request(piece_idx, 0, torrent_state.pieces[piece_idx].total_size);
+-        co_return true;
++awaitable<void> PeerConn::run() {
++    // при любом выходе (ошибка, таймаут, отмена) отдаём недокачанный кусок обратно,
++    // выписываемся из роя и чистим очередь
++    defer({ on_exit(); });
++
++    {
++        auto hs = co_await race::with_timeout(do_handshake(), HANDSHAKE_TIMEOUT);
++        if (!hs || !*hs) {
++            spdlog::warn("[{}] Handshake failed or timed out", peer.str());
++            co_return;
++        }
+     }
+-    // отправлять максимум по 10 кусков по 16 кб максимум
+-    for (size_t i = 0; i < torrent_state.pieces[piece_idx].total_size; i += 16384) {
+-        co_await send_request(
+-            piece_idx, i,
+-            std::min((size_t)(torrent_state.pieces[piece_idx].total_size - i),
+-                     (size_t)(16384)));
++    handshook = true;
++    spdlog::info("[{}] Handshake OK ({})", peer.str(), incoming ? "incoming" : "outgoing");
++
++    opened = true;
++    opened_at = last_write = std::chrono::steady_clock::now();
++    // Регистрируемся в рое и сразу, без пауз, ставим bitfield первым в очередь:
++    // так Have от других соединений гарантированно пойдёт после него.
++    if (hooks.on_open) {
++        hooks.on_open(*this);
+     }
+-    co_return true;
+-    // co_await send_request(piece, 0, 16384);
++    send_bitfield_if_any();
++
++    // Любая из трёх корутин завершилась (в том числе ошибкой) -- останавливаем остальные.
++    co_await race::first_of(reader(), race::first_of(writer(), housekeeper()));
++    spdlog::info("[{}] Finish", peer.str());
+ }
+diff --git a/include/async.hpp b/include/async.hpp
+index abf9ad7..e62e840 100644
+--- a/include/async.hpp
++++ b/include/async.hpp
+@@ -1,7 +1,10 @@
+ #ifndef INCLUDE_ASYNC_HPP_
+ #define INCLUDE_ASYNC_HPP_
+ #include <coroutine>
++#include <deque>
++#include <functional>
+ #include "torrent.hpp"
++#include "wire.hpp"
+ #include "asio.hpp"
+ 
+ using tcp = asio::ip::tcp;
+@@ -26,17 +29,43 @@ struct AsyncConn {
+     explicit AsyncConn(asio::any_io_executor ex) : sock(ex) {}
+ };
+ 
+-/// @brief Соединение с пиром, в основном загружает, но если  пир попросит, может и
+-/// отдавать
+-struct PeerConn2 {
++/// Прочитать ОДНО сообщение пира. Единый разбор для входящих и исходящих
++/// соединений (раньше он был написан дважды: в PeerConn2 и в SeedConn).
++/// Бросает исключение на кривом формате / слишком длинном сообщении.
++awaitable<Message> read_wire_message(AsyncConn &conn, const std::string &tag);
++
++struct PeerConn;
++
++/// Колбэки, через которые соединение сообщает рою (Downloader) о событиях.
++/// Так PeerConn не знает про рой, а рой знает про все свои соединения:
++/// он рассылает Have и решает, кого unchoke'ить.
++struct PeerHooks {
++    std::function<void(PeerConn &)> on_open;      // handshake прошёл
++    std::function<void(PeerConn &)> on_close;     // соединение закрылось (после on_open)
++    std::function<void(PeerConn &)> on_interest;  // peer_interested изменился
++    std::function<void(PeerConn &, uint32_t)> on_piece_done; // кусок скачан и проверен
++};
++
++/// Одно соединение с пиром. Одинаково работает для исходящих (мы подключились) и
++/// входящих (подключились к нам): качает то, что нам нужно, и отдаёт то, что просят.
++/// Различается только порядок handshake.
++///
++/// Чтение и запись разведены: читает reader(), а всё исходящее идёт через очередь
++/// (enqueue) и пишет её единственный писатель writer(). Поэтому из любого места
++/// (ответ на Request, Have от роя, запросы блоков) можно безопасно вызвать
++/// enqueue() -- байты разных сообщений не перемешаются в сокете.
++/// ВАЖНО: корутины соединения предполагают один рабочий поток io_context.
++struct PeerConn {
+     Peer peer;
+     AsyncConn conn;
+     TorrentState &torrent_state;
+-    // time_t last_keep_alive;
++    bool incoming; // true -- handshake пира уже прочитан Listener'ом
++    PeerHooks hooks;
+ 
+     bool handshook = false;
++    bool opened = false; // on_open был вызван
+ 
+-    bool am_choking = true;
++    bool am_choking = true; // мы choke'аем пира (не отдаём ему)
+     bool am_interested = false;
+     bool peer_choking = true;
+     bool peer_interested = false;
+@@ -45,30 +74,68 @@ struct PeerConn2 {
+     std::vector<bool> downloaded{};
+     bool downloaded_all_what_can = false;
+     int current_piece = -1; // кусок, который мы сейчас качаем у этого пира
++    bool nothing_to_do = false; // закрыли, потому что друг другу не нужны
++
++    // статистика (для choker'а и UI)
++    uint64_t uploaded_to_peer = 0;
++    uint64_t downloaded_from_peer = 0;
++    uint64_t up_mark = 0, down_mark = 0; // снимок на прошлом раунде choker'а
++    std::chrono::steady_clock::time_point opened_at{};
++    std::chrono::steady_clock::time_point last_write{};
++
++    // очередь исходящих сообщений
++    struct Out {
++        std::string data;
++        bool is_piece = false; // ответ на Request: его можно отменить (Cancel/choke)
++        uint32_t index = 0, begin = 0, length = 0;
++    };
++    std::deque<Out> out_queue;
++    size_t out_queue_bytes = 0;
++    asio::steady_timer out_signal; // будит писателя, когда в очереди что-то появилось
++
++    PeerConn(Peer p, AsyncConn c, TorrentState &ts, bool is_incoming, PeerHooks h)
++        : peer(p), conn(std::move(c)), torrent_state(ts), incoming(is_incoming),
++          hooks(std::move(h)), out_signal(conn.sock.get_executor()) {}
++    PeerConn(const PeerConn &) = delete;
++    PeerConn &operator=(const PeerConn &) = delete;
++
++    /// Исходящее: подключиться к пиру
++    static awaitable<std::shared_ptr<PeerConn>> connect(asio::io_context &ioc, Peer p,
++                                                        TorrentState &ts, PeerHooks hooks);
++    /// Входящее: принять уже подключённый сокет (handshake пира прочитан)
++    static std::shared_ptr<PeerConn> accepted(tcp::socket sock, Peer p, TorrentState &ts,
++                                              PeerHooks hooks);
++
++    /// Основной цикл. Возвращается / бросает исключение, когда соединение закончилось.
++    awaitable<void> run();
++
++    // --- отправка (всё через очередь) ---
++    void enqueue(std::string data);
++    void send_interested() { enqueue(wire::interested()); }
++    /// choke/unchoke пира с нашей стороны. При choke отбрасывает неотправленные блоки.
++    void set_choking(bool choke);
++    /// Убрать из очереди ещё не отправленный блок (Cancel от пира)
++    void cancel_queued(uint32_t index, uint32_t begin, uint32_t length);
+ 
+-    /// Отдаёт текущий кусок обратно в Missing (при choke / обрыве соединения)
+     void release_current_piece();
++    /// true, если пир уже имеет все куски торрента
++    bool peer_is_seed() const;
+ 
+-    static awaitable<std::shared_ptr<PeerConn2>> create(asio::io_context &ioc, Peer p,
+-                                                        TorrentState &ts);
++    /// Просит у пира следующий кусок, если он нужен и можно (пир нас не choke'ает).
++    void try_request();
++
++  private:
++    void push_out(Out o);
+     awaitable<bool> do_handshake();
+-    awaitable<Message> recv_message();
+     awaitable<std::optional<Message>> recv_message_timeout(std::chrono::seconds timeout);
+-    awaitable<void> send_interested();
+-    awaitable<void> send_not_interested();
+-    awaitable<void> send_keep_alive();
+-    awaitable<void> send_request(uint32_t index, uint32_t begin, uint32_t length);
+-    awaitable<void> send_bitfield();
+-    awaitable<void> send_have(uint32_t index);
+-    awaitable<void> send_unchoke();
+-
+-    /// @brief Загружает байты из сообщения в буфер куска.
+-    /// @brief Если кусок скачан полностью, проверяет sha1 и записывает в файлы.
+-    /// @brief Так же помечает соотв. piece в TorrentState как Done
+-    /// @param msg Распаршенное сообщение от пира
+-    awaitable<void> handle_piece(const Message &msg);
+-    awaitable<void> run();
+-    awaitable<bool> request_next_piece();
++    awaitable<void> reader();
++    awaitable<void> writer();
++    awaitable<void> housekeeper();
++    void on_exit();
++    void send_bitfield_if_any();
++    void handle_piece(const Message &msg);
++    void handle_request(const Message &msg);
++    bool request_next_piece();
+ };
+ 
+-#endif // INCLUDE_ASYNC_HPP_
+\ No newline at end of file
++#endif // INCLUDE_ASYNC_HPP_
+diff --git a/include/boss.hpp b/include/boss.hpp
+index 1d94443..e981adb 100644
+--- a/include/boss.hpp
++++ b/include/boss.hpp
+@@ -5,6 +5,8 @@
+ #include <thread>
+ #include <list>
+ #include <map>
++#include <random>
++#include <algorithm>
+ #include <chrono>
+ #include "torrent.hpp"
+ #include "async.hpp"
+@@ -47,6 +49,21 @@ struct Downloader {
+     bool started = false;
+     std::function<void()> on_complete;
+ 
++    bool finished = false;            // run() завершился
++    bool seed_after_complete = true;  // продолжать раздавать после скачивания
++    bool stop_requested = false;      // просили остановиться (Ctrl+C)
++    bool completed_announced = false; // 'completed' шлётся один раз, при переходе в done
++
++    // Все живые соединения (и входящие, и исходящие): по ним рассылаем Have и
++    // решаем, кого unchoke'ить. Заполняется хуками PeerConn.
++    std::vector<PeerConn *> conns;
++    PeerConn *optimistic = nullptr; // "оптимистичный" unchoke
++    int choke_rounds = 0;
++    std::chrono::steady_clock::time_point last_choke_round =
++        std::chrono::steady_clock::now();
++    std::mt19937 rng{std::random_device{}()};
++    static constexpr size_t UNCHOKE_SLOTS = 4;
++
+     Downloader(TorrentState &_ts, asio::io_context &_ctx)
+         : ts(_ts), ctx(_ctx), announce_host(get_url_hostname(ts.torrent.announce_url)),
+           announce_path(get_url_path(ts.torrent.announce_url)),
+@@ -69,17 +86,19 @@ struct Downloader {
+             ts.set_descriptors_to_readonly(); });
+ 
+         defer({
++            finished = true;
+             if (on_complete) {
+                 on_complete();
+             }
+         });
+ 
+-        // ts.try_load(fs::current_path() / fs::path(ts.torrent.info_hash + ".state"),
+-        // peer_list);
+-
+         if (ts.is_done()) {
+-            spdlog::warn("Torrent already done, aborting");
+-            co_return;
++            if (!seed_after_complete) {
++                spdlog::warn("Torrent already done, aborting");
++                co_return;
++            }
++            spdlog::info("Torrent already complete, seeding");
++            completed_announced = true; // 'completed' шлётся только при переходе в done
+         }
+ 
+         if (!started) {
+@@ -100,33 +119,50 @@ struct Downloader {
+         asio::steady_timer timer(ctx);
+         auto last_clear = std::chrono::steady_clock::now();
+ 
+-        while (!ts.is_done()) {
++        while (!stop_requested) {
+             timer.expires_after(asio::chrono::seconds(1));
+             co_await timer.async_wait(asio::use_awaitable);
+ 
+             auto now = std::chrono::steady_clock::now();
+ 
+-            auto cur_progress = ts.downloaded();
+-            if (cur_progress > last_downloaded) {
+-                last_downloaded = cur_progress;
+-                last_progress = now;
+-            }
++            if (ts.is_done()) {
++                if (!completed_announced) {
++                    completed_announced = true;
++                    spdlog::info("Torrent {} done", ts.torrent.info_hash);
++                    try {
++                        co_await async_send_request("completed");
++                    } catch (const std::exception &e) {
++                        spdlog::warn("Failed to notify tracker about completion: {}",
++                                     e.what());
++                    }
++                    if (!seed_after_complete) {
++                        break;
++                    }
++                    spdlog::info("Seeding now (Ctrl+C to stop)");
++                }
++            } else {
++                auto cur_progress = ts.downloaded();
++                if (cur_progress > last_downloaded) {
++                    last_downloaded = cur_progress;
++                    last_progress = now;
++                }
+ 
+-            auto progress_elapsed =
+-                std::chrono::duration_cast<std::chrono::seconds>(now - last_progress)
+-                    .count();
+-            if (progress_elapsed > 40) {
+-                reconnect_peers();
+-                last_progress = now; // сбрасываем таймер
+-            }
++                auto progress_elapsed =
++                    std::chrono::duration_cast<std::chrono::seconds>(now - last_progress)
++                        .count();
++                if (progress_elapsed > 40) {
++                    reconnect_peers();
++                    last_progress = now; // сбрасываем таймер
++                }
+ 
+-            // проверка зависших кусков
+-            auto clear_elapsed =
+-                std::chrono::duration_cast<std::chrono::seconds>(now - last_clear)
+-                    .count();
+-            if (clear_elapsed > 30) {
+-                ts.clear_downloading_pieces();
+-                last_clear = now;
++                // проверка зависших кусков
++                auto clear_elapsed =
++                    std::chrono::duration_cast<std::chrono::seconds>(now - last_clear)
++                        .count();
++                if (clear_elapsed > 30) {
++                    ts.clear_downloading_pieces();
++                    last_clear = now;
++                }
+             }
+ 
+             // проверка трекера
+@@ -153,6 +189,12 @@ struct Downloader {
+ 
+             spawn_new_peers();
+ 
++            // раз в 10 секунд пересматриваем, кого unchoke'ить
++            if (now - last_choke_round >= std::chrono::seconds(10)) {
++                choke_round();
++                last_choke_round = now;
++            }
++
+             // сохраняем стейт
+             auto save_elapsed = std::chrono::duration_cast<std::chrono::seconds>(
+                                     now - last_saved_progress)
+@@ -167,18 +209,132 @@ struct Downloader {
+             }
+         }
+ 
+-        spdlog::info("Torrent {} done", ts.torrent.info_hash);
++        // Выходим: закрываем соединения и говорим трекеру, что уходим.
++        for (auto &h : peer_handles) {
++            if (!h.finished)
++                h.cancel.emit(asio::cancellation_type::terminal);
++        }
+         try {
+-            if (ts.is_done()) {
+-                co_await async_send_request("completed");
+-            } else {
+-                co_await async_send_request("stopped");
+-            }
++            co_await async_send_request("stopped");
+         } catch (const std::exception &e) {
+             spdlog::warn("Failed to notify tracker on shutdown: {}", e.what());
+         }
+     }
+ 
++    /// Попросить рой остановиться (Ctrl+C): run() выйдет в течение секунды.
++    void request_stop() { stop_requested = true; }
++
++    /// Принять входящее соединение (handshake пира уже прочитан Listener'ом).
++    void add_incoming(tcp::socket sock, Peer peer) {
++        if (stop_requested || conns.size() >= MAX_CONNECTIONS + 20) {
++            return; // сокет закроется деструктором
++        }
++        auto &handle = peer_handles.emplace_back(peer);
++        asio::co_spawn(
++            ctx,
++            [this, peer, &handle, s = std::move(sock)]() mutable -> awaitable<void> {
++                try {
++                    auto pc = PeerConn::accepted(std::move(s), peer, ts, make_hooks());
++                    co_await pc->run();
++                } catch (const asio::system_error &e) {
++                    spdlog::warn("[{}] (incoming) asio error: {} ({})", peer.str(),
++                                 e.what(), e.code().message());
++                } catch (const std::exception &e) {
++                    spdlog::warn("[{}] (incoming) error: {}", peer.str(), e.what());
++                } catch (...) {
++                    spdlog::warn("[{}] (incoming) unknown exception", peer.str());
++                }
++                handle.finished_at = std::chrono::steady_clock::now();
++                handle.finished = true;
++            },
++            asio::bind_cancellation_slot(handle.cancel.slot(), asio::detached));
++    }
++
++    // ───────────── реестр соединений, Have и choker ─────────────
++
++    PeerHooks make_hooks() {
++        PeerHooks h;
++        h.on_open = [this](PeerConn &c) { conns.push_back(&c); };
++        h.on_close = [this](PeerConn &c) {
++            conns.erase(std::remove(conns.begin(), conns.end(), &c), conns.end());
++            if (optimistic == &c)
++                optimistic = nullptr;
++        };
++        h.on_interest = [this](PeerConn &c) { on_peer_interest(c); };
++        h.on_piece_done = [this](PeerConn &, uint32_t index) { broadcast_have(index); };
++        return h;
++    }
++
++    /// Мы докачали и проверили кусок: сообщаем всем, кто его ещё не имеет.
++    void broadcast_have(uint32_t index) {
++        for (auto *c : conns) {
++            const bool has = index < c->bitfield.size() && c->bitfield[index];
++            if (!has) {
++                c->enqueue(wire::have(index));
++            }
++        }
++    }
++
++    /// Пир стал (не)заинтересован в нас: если есть свободный слот -- сразу unchoke,
++    /// не дожидаясь очередного раунда choker'а.
++    void on_peer_interest(PeerConn &c) {
++        if (c.peer_interested) {
++            const size_t unchoked = std::count_if(
++                conns.begin(), conns.end(), [](PeerConn *p) { return !p->am_choking; });
++            if (c.am_choking && unchoked < UNCHOKE_SLOTS + 1) {
++                c.set_choking(false);
++            }
++        } else if (!c.am_choking) {
++            c.set_choking(true);
++        }
++    }
++
++    /// Раз в 10 секунд: лучшие UNCHOKE_SLOTS заинтересованных пиров + один
++    /// "оптимистичный" (меняется раз в 3 раунда) получают unchoke, остальные choke.
++    /// Лучшие -- по скорости: пока качаем, это те, кто больше дал нам (взаимность);
++    /// когда раздаём -- те, кому мы больше отдали.
++    void choke_round() {
++        std::vector<PeerConn *> cand;
++        for (auto *c : conns) {
++            if (c->peer_interested)
++                cand.push_back(c);
++        }
++        const bool seeding = ts.is_done();
++        auto rate = [&](PeerConn *c) {
++            return seeding ? c->uploaded_to_peer - c->up_mark
++                           : c->downloaded_from_peer - c->down_mark;
++        };
++        std::sort(cand.begin(), cand.end(),
++                  [&](PeerConn *a, PeerConn *b) { return rate(a) > rate(b); });
++
++        std::set<PeerConn *> unchoke;
++        for (size_t i = 0; i < cand.size() && unchoke.size() < UNCHOKE_SLOTS; i++)
++            unchoke.insert(cand[i]);
++
++        const bool opt_valid =
++            optimistic != nullptr && optimistic->peer_interested &&
++            std::find(conns.begin(), conns.end(), optimistic) != conns.end();
++        if (!opt_valid || choke_rounds % 3 == 0) {
++            std::vector<PeerConn *> rest;
++            for (auto *c : cand) {
++                if (!unchoke.count(c))
++                    rest.push_back(c);
++            }
++            optimistic = rest.empty() ? nullptr : rest[rng() % rest.size()];
++        }
++        if (optimistic)
++            unchoke.insert(optimistic);
++
++        for (auto *c : conns) {
++            c->set_choking(!unchoke.count(c));
++        }
++        for (auto *c : conns) {
++            c->up_mark = c->uploaded_to_peer;
++            c->down_mark = c->downloaded_from_peer;
++        }
++        choke_rounds++;
++    }
++
+     awaitable<AsyncHttpConn::response> async_send_request(std::string event = "") {
+         spdlog::debug("CALL async_send_request");
+         // clang-format off
+@@ -190,7 +346,7 @@ struct Downloader {
+             "info_hash=" + ts.torrent.urlencoded_info_hash +
+             "&peer_id=" + ts.client_id + 
+             "&port=" + std::to_string(port) + 
+-            "&uploaded=0" +
++            "&uploaded=" + std::to_string(ts.uploaded_bytes.load()) +
+             "&downloaded=" + std::to_string(ts.downloaded()) +
+             "&left=" + std::to_string(ts.torrent.total_length - ts.downloaded()) +
+             "&compact=1" + "&event=" + event;
+@@ -298,9 +454,12 @@ struct Downloader {
+                     // сколько ждать до следующей попытки подключения к этому пиру
+                     auto delay = 30s;
+                     try {
+-                        auto pc = co_await PeerConn2::create(ctx, peer, ts);
++                        auto pc = co_await PeerConn::connect(ctx, peer, ts, make_hooks());
+                         co_await pc->run();
+-                        if (pc->downloaded_all_what_can) {
++                        if (pc->nothing_to_do) {
++                            // друг другу не нужны; раздатчикам-сидам не стучимся часто
++                            delay = ts.is_done() ? 600s : 120s;
++                        } else if (pc->downloaded_all_what_can) {
+                             delay = 120s; // у него сейчас нечего взять
+                         }
+                     } catch (const asio::system_error &e) {
+diff --git a/include/protocol.hpp b/include/protocol.hpp
+index 5934b6b..ec76136 100644
+--- a/include/protocol.hpp
++++ b/include/protocol.hpp
+@@ -7,6 +7,7 @@
+ #include <algorithm>
+ #include <cctype>
+ #include "asio.hpp"
++#include "race.hpp"
+ #include "asio/ssl.hpp"
+ #include "spdlog/spdlog.h"
+ using tcp = asio::ip::tcp;
+@@ -145,7 +146,19 @@ struct AsyncHttpConn {
+         co_return response{status_code == 200, status_code, std::move(body)};
+     }
+ 
++    // Общий таймаут на весь запрос к трекеру (резолв + подключение + ответ): без него
++    // зависший трекер подвешивал и обычный announce, и корректное завершение.
+     awaitable<response> async_get(std::string path) {
++        auto r = co_await race::with_timeout(async_get_impl(std::move(path)),
++                                             std::chrono::seconds(20));
++        if (!r) {
++            spdlog::error("Tracker request timed out");
++            co_return response{false, 0, "tracker request timed out"};
++        }
++        co_return std::move(*r);
++    }
++
++    awaitable<response> async_get_impl(std::string path) {
+         spdlog::debug("CALL async_get ");
+         if (protocol == "udp") {
+             spdlog::error("UDP trackers are not supported yet ({})", host);
+diff --git a/include/race.hpp b/include/race.hpp
+new file mode 100644
+index 0000000..e525526
+--- /dev/null
++++ b/include/race.hpp
+@@ -0,0 +1,71 @@
++#ifndef INCLUDE_RACE_HPP_
++#define INCLUDE_RACE_HPP_
++// Вспомогательные "гонки" корутин.
++//
++// Почему не operator|| из asio::experimental::awaitable_operators: он отменяет
++// соседнюю ветку, только если первая завершилась УСПЕШНО. Если ветка бросила
++// исключение (обрыв соединения, EOF, ошибка записи), соседняя не отменяется и вся
++// группа висит, пока та не закончится сама. На практике: пир закрыл соединение, а
++// мы узнавали об этом только по таймауту (минуты).
++// Здесь первая завершившаяся ветка (хоть успехом, хоть исключением) отменяет вторую.
++#include <chrono>
++#include <exception>
++#include <optional>
++#include <type_traits>
++#include <asio/experimental/parallel_group.hpp>
++#include "asio.hpp"
++
++namespace race {
++
++/// Выполняет a и b параллельно. Возвращается, когда завершилась любая из них,
++/// вторая отменяется. Исключение первой завершившейся пробрасывается.
++inline asio::awaitable<void> first_of(asio::awaitable<void> a, asio::awaitable<void> b) {
++    auto ex = co_await asio::this_coro::executor;
++    auto [order, ea, eb] =
++        co_await asio::experimental::make_parallel_group(
++            asio::co_spawn(ex, std::move(a), asio::deferred),
++            asio::co_spawn(ex, std::move(b), asio::deferred))
++            .async_wait(asio::experimental::wait_for_one(), asio::use_awaitable);
++    std::exception_ptr e = order[0] == 0 ? ea : eb;
++    if (e)
++        std::rethrow_exception(e);
++}
++
++/// Выполняет op с ограничением по времени. Для T != void возвращает optional
++/// (nullopt -- время вышло), для void возвращает bool (false -- время вышло).
++/// Исключение op пробрасывается сразу, не дожидаясь таймера.
++template <typename T>
++auto with_timeout(asio::awaitable<T> op, std::chrono::steady_clock::duration d)
++    -> asio::awaitable<std::conditional_t<std::is_void_v<T>, bool, std::optional<T>>> {
++    auto ex = co_await asio::this_coro::executor;
++    asio::steady_timer timer(ex, d);
++    if constexpr (std::is_void_v<T>) {
++        auto [order, e_op, ec] =
++            co_await asio::experimental::make_parallel_group(
++                asio::co_spawn(ex, std::move(op), asio::deferred),
++                timer.async_wait(asio::deferred))
++                .async_wait(asio::experimental::wait_for_one(), asio::use_awaitable);
++        if (order[0] == 0) {
++            if (e_op)
++                std::rethrow_exception(e_op);
++            co_return true;
++        }
++        co_return false;
++    } else {
++        auto [order, e_op, r_op, ec] =
++            co_await asio::experimental::make_parallel_group(
++                asio::co_spawn(ex, std::move(op), asio::deferred),
++                timer.async_wait(asio::deferred))
++                .async_wait(asio::experimental::wait_for_one(), asio::use_awaitable);
++        if (order[0] == 0) {
++            if (e_op)
++                std::rethrow_exception(e_op);
++            co_return std::optional<T>(std::move(r_op));
++        }
++        co_return std::nullopt;
++    }
++}
++
++} // namespace race
++
++#endif // INCLUDE_RACE_HPP_
+diff --git a/include/sender.cpp b/include/sender.cpp
+index 73db8b3..cf08f4c 100644
+--- a/include/sender.cpp
++++ b/include/sender.cpp
+@@ -1,237 +1,90 @@
+ #include "sender.hpp"
+-
+-awaitable<std::shared_ptr<SeedConn>> SeedConn::create(asio::io_context &ctx, Peer p) {
+-    auto c = std::make_shared<SeedConn>(SeedConn{p, co_await AsyncConn::connect(ctx, p)});
+-    co_return c;
+-}
+-
+-awaitable<bool> SeedConn::do_handshake() {
+-    // получаем
+-    auto resp = co_await conn.recv_exact(68);
+-
+-    if (resp[0] != 19) {
+-        conn.sock.close();
+-        co_return false;
+-    }
+-    if (std::string(resp.begin() + 1, resp.begin() + 20) != "BitTorrent protocol") {
+-        conn.sock.close();
+-        co_return false;
+-    }
+-    std::array<uint8_t, 20> buf = std::array<uint8_t, 20>();
+-    for (int i = 0; i < 20; i++) {
+-        buf[i] = resp[28 + i];
+-    }
+-    if (!TorrentState::torrent_map.contains(buf)) {
+-        co_return false;
+-    } else {
+-        torrent_state = TorrentState::torrent_map.at(buf);
+-    }
+-    // отправляем
+-    std::string hs;
+-    hs.reserve(68);
+-    hs += static_cast<char>(19);
+-    hs += "BitTorrent protocol";
+-    hs += std::string(8, '\0');
+-    for (int i = 0; i < 20; i++)
+-        hs += static_cast<char>(torrent_state->torrent.info_hash_raw[i]);
+-    hs += torrent_state->client_id;
+-    co_await conn.send(hs);
+-    co_return true;
+-}
+-
+-awaitable<Message> SeedConn::recv_message() {
+-    auto buf4 = co_await conn.recv_exact(4);
+-    uint32_t len = ntohl(*reinterpret_cast<uint32_t *>(buf4.data()));
+-
+-    Message msg;
+-    msg.length = len;
+-
+-    if (len == 0) {
+-        msg.type = MessageType::KeepAlive;
+-        co_return msg;
+-    }
+-
+-    uint8_t id;
+-    co_await conn.recv_into(&id, 1);
+-    msg.type = (MessageType)id;
+-
+-    if (msg.type == MessageType::Choke || msg.type == MessageType::Unchoke ||
+-        msg.type == MessageType::Interested || msg.type == MessageType::Not_Interested) {
+-        spdlog::debug("[{}] Recv id={}", peer.str(), (int)msg.type);
+-        co_return msg;
+-    }
+-
+-    if (msg.type == MessageType::Have) {
+-        uint32_t b;
+-        co_await conn.recv_into(&b, 4);
+-        msg.index = ntohl(b);
+-
+-        spdlog::debug("[{}] Recv Have piece={}", peer.str(), msg.index);
+-        co_return msg;
+-    }
+-
+-    if (msg.type == MessageType::Bitfield) {
+-        msg.data = co_await conn.recv_exact(msg.length - 1);
+-        spdlog::debug("[{}] Recv Bitfield ({} bytes)", peer.str(), msg.data.size());
+-        co_return msg;
+-    }
+-
+-    if (msg.type == MessageType::Piece) {
+-        uint32_t idx, beg;
+-        co_await conn.recv_into(&idx, 4);
+-        co_await conn.recv_into(&beg, 4);
+-
+-        msg.index = ntohl(idx);
+-        msg.begin = ntohl(beg);
+-        msg.data = co_await conn.recv_exact(msg.length - 9);
+-
+-        spdlog::debug("[{}] Recv Piece index={} begin={} size={}", peer.str(), msg.index,
+-                      msg.begin, msg.data.size());
+-
+-        co_return msg;
+-    }
+-
+-    if (msg.type == MessageType::Request) {
+-        uint32_t idx, beg, req_len;
+-        co_await conn.recv_into(&idx, 4);
+-        co_await conn.recv_into(&beg, 4);
+-        co_await conn.recv_into(&req_len, 4);
+-
+-        msg.index = ntohl(idx);
+-        msg.begin = ntohl(beg);
+-        msg.length = ntohl(req_len);
+-
+-        spdlog::debug("[{}] Recv Request index={} begin={} len={}", peer.str(), msg.index,
+-                      msg.begin, msg.length);
+-
+-        co_return msg;
++#include "race.hpp"
++
++using namespace std::chrono_literals;
++
++static constexpr auto INCOMING_HANDSHAKE_TIMEOUT = 15s;
++// Столько соединений одновременно может ждать handshake: иначе молчащие сокеты
++// можно копить бесконечно.
++static constexpr size_t MAX_PENDING_HANDSHAKES = 100;
++
++Listener::Listener(asio::io_context &ioc, uint16_t port, Dispatcher d)
++    : ctx(ioc), acceptor(ioc), dispatch(std::move(d)) {
++    try {
++        tcp::endpoint ep(tcp::v4(), port);
++        acceptor.open(ep.protocol());
++#ifndef _WIN32
++        // На Windows SO_REUSEADDR позволяет второму процессу занять тот же порт.
++        acceptor.set_option(tcp::acceptor::reuse_address(true));
++#endif
++        acceptor.bind(ep);
++        acceptor.listen();
++        listening = true;
++        spdlog::info("Listening for incoming peers on port {}", port);
++    } catch (const std::exception &e) {
++        // Порт занят -- не повод падать: качать и отдавать по исходящим можно и так.
++        spdlog::warn("Cannot listen on port {}: {} (incoming connections disabled)", port,
++                     e.what());
+     }
+-
+-    spdlog::debug("[{}] Recv unknown id={}, skipping {} bytes", peer.str(), (int)msg.type,
+-                  len - 1);
+-
+-    co_await conn.recv_exact(msg.length - 1);
+-    co_return msg;
+ }
+ 
+-awaitable<void> SeedConn::send_keep_alive() {
+-    std::string buf(4, '\0');
+-    co_await conn.send(buf);
+-}
+-
+-awaitable<void> SeedConn::send_bitfield() {
+-    size_t num_pieces = torrent_state->torrent.info.pieces.size();
+-    size_t num_bytes = (num_pieces + 7) / 8;
+-    std::string payload(num_bytes, '\0');
+-    for (size_t i = 0; i < num_pieces; i++) {
+-        if (torrent_state->pieces[i].state == PieceStatus::State::Done)
+-            payload[i / 8] |= (1 << (7 - (i % 8)));
+-    }
+-    std::string msg = u32_to_str(1 + num_bytes);
+-    msg += static_cast<char>(5);
+-    msg += payload;
+-    co_await conn.send(msg);
+-}
+-
+-awaitable<void> SeedConn::send_have(uint32_t index) {
+-    std::string payload;
+-    payload += u32_to_str(5);
+-    payload += static_cast<char>(4);
+-    payload += u32_to_str(index);
+-    co_await conn.send(payload);
+-}
+-
+-awaitable<void> SeedConn::send_unchoke() {
+-    std::string buf = u32_to_str(1);
+-    buf += static_cast<char>(1);
+-    co_await conn.send(buf);
+-}
+-
+-awaitable<void> SeedConn::run() {
+-    if (!co_await do_handshake()) {
+-        spdlog::warn("[{}] Handshake failed", peer.str());
+-        conn.sock.close();
++awaitable<void> Listener::run() {
++    if (!listening) {
+         co_return;
+     }
+-    spdlog::debug("[{}] Handshake OK", peer.str());
+-
+-    co_await send_unchoke();
+-    co_await send_bitfield();
+-
+-    while (true) {
+-        Message msg = co_await recv_message();
+-
+-        switch (msg.type) {
+-        case MessageType::KeepAlive:
+-            co_await send_keep_alive();
+-            break;
+-        case MessageType::Interested:
+-            peer_interested = true;
+-            break;
+-        case MessageType::Request:
+-            co_await handle_request(msg);
+-            break;
+-        case MessageType::Choke:
+-        case MessageType::Unchoke:
+-        case MessageType::Not_Interested:
+-        case MessageType::Have:
+-        case MessageType::Bitfield:
+-        case MessageType::Piece:
+-        case MessageType::Cancel:
+-        case MessageType::Port:
+-        case MessageType::Handshake:
+-            break;
++    for (;;) {
++        bool failed = false;
++        try {
++            tcp::socket sock = co_await acceptor.async_accept(asio::use_awaitable);
++            asio::co_spawn(ctx, handle(std::move(sock)), asio::detached);
++        } catch (const asio::system_error &e) {
++            if (e.code() == asio::error::operation_aborted) {
++                co_return; // acceptor закрыт
++            }
++            spdlog::warn("accept failed: {}", e.what());
++            failed = true;
++        }
++        if (failed) {
++            // небольшая пауза, чтобы не крутиться в цикле при EMFILE и т.п.
++            asio::steady_timer t(ctx, 200ms);
++            co_await t.async_wait(asio::use_awaitable);
+         }
+     }
+ }
+ 
+-awaitable<void> SeedConn::handle_request(const Message &msg) {
+-    // Все три поля приходят от удалённого пира -- проверяем, иначе выход за
+-    // границы вектора (чтение чужой памяти) или аллокация произвольного размера.
+-    if (msg.index >= torrent_state->pieces.size() ||
+-        torrent_state->pieces[msg.index].state != PieceStatus::State::Done ||
+-        msg.length == 0 || msg.length > 128 * 1024 ||
+-        static_cast<uint64_t>(msg.begin) + msg.length >
+-            torrent_state->pieces[msg.index].total_size) {
+-        conn.sock.close();
+-        co_return;
+-    }
+-
+-    std::vector<uint8_t> block = torrent_state->get_piece_by_index(msg.index);
+-    if (block.size() < static_cast<uint64_t>(msg.begin) + msg.length) {
+-        conn.sock.close();
+-        co_return;
++awaitable<void> Listener::handle(tcp::socket sock) {
++    if (pending >= MAX_PENDING_HANDSHAKES) {
++        co_return; // сокет закроется деструктором
++    }
++    ++pending;
++    struct Guard {
++        size_t &n;
++        ~Guard() { --n; }
++    } guard{pending};
++
++    try {
++        Peer peer = Peer::from_endpoint(sock.remote_endpoint());
++        sock.set_option(asio::ip::tcp::no_delay(true));
++
++        std::array<uint8_t, 68> hs;
++        const bool got = co_await race::with_timeout(
++            [&]() -> awaitable<void> {
++                co_await asio::async_read(sock, asio::buffer(hs), asio::use_awaitable);
++            }(),
++            INCOMING_HANDSHAKE_TIMEOUT);
++        if (!got) {
++            spdlog::debug("[{}] incoming: handshake timeout", peer.str());
++            co_return;
++        }
++        if (!wire::handshake_protocol_ok(hs.data())) {
++            spdlog::debug("[{}] incoming: not a BitTorrent handshake", peer.str());
++            co_return;
++        }
++        auto info_hash = wire::handshake_info_hash(hs.data());
++        if (!dispatch || !dispatch(info_hash, std::move(sock), peer)) {
++            spdlog::debug("[{}] incoming: unknown torrent", peer.str());
++        }
++    } catch (const std::exception &e) {
++        spdlog::debug("incoming connection dropped: {}", e.what());
+     }
+-    // begin и length из запроса — пир просит конкретный блок внутри куска
+-    uint32_t begin = msg.begin;
+-    uint32_t length = msg.length;
+-
+-    std::string out;
+-    out += u32_to_str(9 + length); // len
+-    out += static_cast<char>(7);   // id = Piece
+-    out += u32_to_str(msg.index);  // index
+-    out += u32_to_str(begin);      // begin
+-    out += std::string(block.begin() + begin, block.begin() + begin + length);
+-
+-    co_await conn.send(out);
+ }
+-
+-awaitable<void> SeedServer::run() {
+-    std::cout << "Server started, waiting for connections..." << std::endl;
+-
+-    for (;;) {
+-        std::cout << "Waiting for new connection..." << std::endl;
+-
+-        auto sock = co_await acceptor.async_accept(asio::use_awaitable);
+-        auto peer = Peer::from_endpoint(sock.remote_endpoint());
+-
+-        std::cout << "New connection from: " << peer.str() << std::endl;
+-
+-        auto conn = std::make_shared<SeedConn>(SeedConn{
+-            .peer = peer,
+-            .conn = AsyncConn::from_socket(std::move(sock)),
+-        });
+-
+-        co_spawn(ioc, conn->run(), asio::detached);
+-    }
+-}
+\ No newline at end of file
+diff --git a/include/sender.hpp b/include/sender.hpp
+index 420ba0b..5b3de66 100644
+--- a/include/sender.hpp
++++ b/include/sender.hpp
+@@ -1,47 +1,30 @@
+ #ifndef INCLUDE_SENDER_HPP_
+ #define INCLUDE_SENDER_HPP_
+-
+-#include <coroutine>
++#include <functional>
+ #include "async.hpp"
+ 
+-struct SeedConn {
+-    Peer peer;
+-    AsyncConn conn;
+-    TorrentState *torrent_state = nullptr;
+-    // std::chrono::steady_clock::time_point last_keep_alive;
+-
+-    bool handshook = false;
+-
+-    bool am_choking = true;
+-    bool am_interested = false;
+-    bool peer_choking = true;
+-    bool peer_interested = false;
+-
+-    static awaitable<std::shared_ptr<SeedConn>> create(asio::io_context &ctx, Peer p) ;
+-
+-    awaitable<bool> do_handshake();
+-    awaitable<Message> recv_message() ;
+-    awaitable<void> send_keep_alive();
+-
+-    awaitable<void> send_bitfield();
+-
+-    awaitable<void> send_have(uint32_t index) ;
+-
+-    awaitable<void> send_unchoke();
+-    awaitable<void> run();
+-
+-    awaitable<void> handle_request(const Message &msg);
+-    
+-};
+-
+-struct SeedServer {
+-    asio::io_context &ioc;
++/// Принимает входящие соединения. Читает handshake пира, по info_hash находит
++/// торрент и передаёт сокет рою (Downloader) этого торрента -- дальше им занимается
++/// обычный PeerConn (тот же, что и для исходящих). Больше Listener ничего не делает.
++/// (Раньше здесь были SeedServer + SeedConn: отдельный класс соединения только для
++/// отдачи, с дублированным handshake/разбором сообщений.)
++struct Listener {
++    /// Вызывается после успешного handshake. Должен вернуть true, если торрент
++    /// найден и сокет принят; иначе соединение будет закрыто.
++    using Dispatcher =
++        std::function<bool(const std::array<uint8_t, 20> &, tcp::socket &&, Peer)>;
++
++    asio::io_context &ctx;
+     tcp::acceptor acceptor;
+-    
+-    SeedServer(asio::io_context &ioc, uint16_t port)
+-        : ioc(ioc), acceptor(ioc, tcp::endpoint(tcp::v4(), port)) {}
++    Dispatcher dispatch;
++    bool listening = false;
++    size_t pending = 0; // соединения, у которых handshake ещё не получен
+ 
++    Listener(asio::io_context &ioc, uint16_t port, Dispatcher d);
+     awaitable<void> run();
++
++  private:
++    awaitable<void> handle(tcp::socket sock);
+ };
+ 
+ #endif // INCLUDE_SENDER_HPP_
+diff --git a/include/session.hpp b/include/session.hpp
+index caa71b6..cb5f4cf 100644
+--- a/include/session.hpp
++++ b/include/session.hpp
+@@ -1,6 +1,8 @@
+ #ifndef INCLUDE_SESSION_HPP_
+ #define INCLUDE_SESSION_HPP_
++#include <csignal>
+ #include <list>
++#include <mutex>
+ #include <filesystem>
+ #include "torrent.hpp"
+ #include "boss.hpp"
+@@ -20,44 +22,65 @@ struct TorrentSession {
+ };
+ 
+ struct App {
++    // ВАЖЕН ПОРЯДОК ЧЛЕНОВ. sessions объявлены ПЕРВЫМИ, значит уничтожаются
++    // ПОСЛЕДНИМИ -- уже после ctx. При разрушении ctx asio уничтожает ещё не
++    // завершённые корутины, а их деструкторы (хуки PeerConn, release_current_piece)
++    // обращаются к сессиям. Раньше сессии умирали раньше ctx.
++    std::list<TorrentSession> sessions;
++    std::mutex sessions_mutex; // add_torrent вызывается из main-потока, остальное из io
+     asio::io_context ctx;
+     asio::executor_work_guard<asio::io_context::executor_type> work_guard;
+-    std::list<TorrentSession> sessions;
++    asio::signal_set signals;
+     std::vector<std::thread> download_threads;
+-    SeedServer uploader;
++    Listener listener;
+     DHTClient dht_client;
+-    App() : work_guard(asio::make_work_guard(ctx)), uploader(ctx, 6888), dht_client(ctx) {
++
++    bool seed = true; // продолжать раздачу после окончания загрузки
++    int signal_count = 0;
++
++    App()
++        : work_guard(asio::make_work_guard(ctx)), signals(ctx, SIGINT, SIGTERM),
++          listener(ctx, 6888,
++                   [this](const std::array<uint8_t, 20> &hash, tcp::socket &&sock,
++                          Peer peer) { return dispatch_incoming(hash, std::move(sock), peer); }),
++          dht_client(ctx) {
+         spdlog::debug("App built");
++
++        arm_signals();
++        // Listener запускаем до рабочих потоков
++        asio::co_spawn(ctx, listener.run(), asio::detached);
++
+         for (short i = 0; i < THREAD_COUNT; i++) {
+             download_threads.emplace_back([this]() { ctx.run(); });
+         }
+         spdlog::debug("Started {} threads", THREAD_COUNT);
+-
+-        // asio::co_spawn(
+-        //     ctx, [&]() -> awaitable<void> { co_await uploader.run(); },
+-        //     asio::detached);
+-
+-        spdlog::debug("SeedServer started");
+     }
+ 
+     void add_torrent(fs::path torrent, fs::path dest_folder = fs::current_path()) {
+         // add and start new session
+         Torrent t(torrent);
+-        // print_torrent(t);
+-        sessions.emplace_back(ctx, t, dest_folder);
++        Downloader *dl;
++        {
++            std::lock_guard<std::mutex> lock(sessions_mutex);
++            sessions.emplace_back(ctx, t, dest_folder);
++            dl = &sessions.back().downloader;
++        }
+         spdlog::debug("Added new session for torrent {}", t.info_hash);
+ 
+-        auto *dl = &sessions.back().downloader;
++        dl->seed_after_complete = seed;
+         dl->on_complete = [this]() {
+-            // проверяем все ли торренты готовы
+-            bool all_done = true;
+-            for (auto &s : sessions) {
+-                if (!s.torrent_state.is_done()) {
+-                    all_done = false;
+-                    break;
++            // run() каждой сессии закончился -- можно останавливаться
++            bool all_finished = true;
++            {
++                std::lock_guard<std::mutex> lock(sessions_mutex);
++                for (auto &s : sessions) {
++                    if (!s.downloader.finished) {
++                        all_finished = false;
++                        break;
++                    }
+                 }
+             }
+-            if (all_done) {
++            if (all_finished) {
+                 spdlog::debug("Work guard reset");
+                 work_guard.reset();
+                 ctx.stop();
+@@ -77,9 +100,51 @@ struct App {
+ 
+     void remove_torrent(...);
+ 
+-    ~App() {
+-        // work_guard.reset();
++    /// Входящее соединение с уже прочитанным handshake: отдаём рою нужного торрента.
++    bool dispatch_incoming(const std::array<uint8_t, 20> &hash, tcp::socket &&sock,
++                           Peer peer) {
++        std::lock_guard<std::mutex> lock(sessions_mutex);
++        for (auto &s : sessions) {
++            if (s.torrent_state.torrent.info_hash_raw == hash) {
++                s.downloader.add_incoming(std::move(sock), peer);
++                return true;
++            }
++        }
++        return false;
++    }
++
++    /// Мягкая остановка: рои дошлют трекеру 'stopped', сохранят состояние и выйдут.
++    void stop_all() {
++        std::lock_guard<std::mutex> lock(sessions_mutex);
++        if (sessions.empty()) {
++            work_guard.reset();
++            ctx.stop();
++            return;
++        }
++        for (auto &s : sessions) {
++            s.downloader.request_stop();
++        }
++    }
+ 
++    void arm_signals() {
++        signals.async_wait([this](const asio::error_code &ec, int sig) {
++            if (ec)
++                return;
++            if (++signal_count == 1) {
++                spdlog::info("Signal {} received: stopping gracefully "
++                             "(press Ctrl+C again to force)",
++                             sig);
++                stop_all();
++                arm_signals();
++            } else {
++                spdlog::warn("Forced exit");
++                work_guard.reset();
++                ctx.stop();
++            }
++        });
++    }
++
++    ~App() {
+         for (size_t i = 0; i < download_threads.size(); i++) {
+             if (download_threads[i].joinable()) {
+                 download_threads[i].join();
+@@ -88,4 +153,4 @@ struct App {
+     }
+ };
+ 
+-#endif // INCLUDE_SESSION_HPP_
+\ No newline at end of file
++#endif // INCLUDE_SESSION_HPP_
+diff --git a/include/torrent.cpp b/include/torrent.cpp
+index 027edb2..6fdcd52 100644
+--- a/include/torrent.cpp
++++ b/include/torrent.cpp
+@@ -476,40 +476,68 @@ bool TorrentState::try_load(fs::path filepath) {
+ }
+ 
+ // --- get_piece_by_index
+-std::vector<uint8_t> TorrentState::get_piece_by_index(size_t index) const {
+-    uint64_t piece_global_offset = index * torrent.info.piece_length;
+-    uint64_t remain = pieces[index].total_size;
+-    std::vector<uint8_t> buffer(remain);
+-    uint64_t buff_offset = 0;
+-
+-    // найти первый файл, с оффсетом <= оффсета куска
+-    auto it = torfiles.lower_bound(piece_global_offset);
+-    if (it != torfiles.begin()) {
+-        --it;
++bool TorrentState::read_range(uint64_t offset, uint8_t *out, size_t len) const {
++    // первый файл с global_offset > offset, нам нужен предыдущий
++    auto it = torfiles.upper_bound(offset);
++    if (it == torfiles.begin())
++        return false;
++    --it;
++    while (len > 0) {
++        if (it == torfiles.end())
++            return false;
++        TorFile &tf = **it;
++        if (offset < tf.global_offset || offset >= tf.global_offset + tf.size)
++            return false; // дыра в раскладке (не должно быть)
++        const uint64_t file_off = offset - tf.global_offset;
++        const size_t n = static_cast<size_t>(std::min<uint64_t>(len, tf.size - file_off));
++        if (!tf.descriptor.read(reinterpret_cast<char *>(out), n, file_off))
++            return false;
++        offset += n;
++        out += n;
++        len -= n;
++        ++it;
+     }
++    return true;
++}
+ 
+-    while (remain > 0 && it != torfiles.end()) {
++bool TorrentState::write_range(uint64_t offset, const uint8_t *data, size_t len) {
++    auto it = torfiles.upper_bound(offset);
++    if (it == torfiles.begin())
++        return false;
++    --it;
++    while (len > 0) {
++        if (it == torfiles.end())
++            return false;
+         TorFile &tf = **it;
+-        size_t file_offset = piece_global_offset - tf.global_offset;
+-        size_t to_read = std::min(remain, (uint64_t)(tf.size - file_offset));
++        if (offset < tf.global_offset || offset >= tf.global_offset + tf.size)
++            return false;
++        const uint64_t file_off = offset - tf.global_offset;
++        const size_t n = static_cast<size_t>(std::min<uint64_t>(len, tf.size - file_off));
++        if (!tf.descriptor.write(reinterpret_cast<const char *>(data), n, file_off))
++            return false;
++        offset += n;
++        data += n;
++        len -= n;
++        ++it;
++    }
++    return true;
++}
+ 
+-#ifdef USING_SFILE
+-        tf.descriptor.read(reinterpret_cast<char *>(buffer.data() + buff_offset), to_read,
+-                           file_offset);
+-#else
+-        {
+-            std::lock_guard<std::mutex> lock(tf.mut);
+-            tf.descriptor.seekp(file_offset, std::ios::beg);
+-            tf.descriptor.read(reinterpret_cast<char *>(buffer.data() + buff_offset),
+-                               to_read);
+-        }
+-#endif
++bool TorrentState::read_block(size_t piece_index, uint32_t begin, uint32_t length,
++                              std::vector<uint8_t> &out) const {
++    if (piece_index >= pieces.size())
++        return false;
++    if (static_cast<uint64_t>(begin) + length > pieces[piece_index].total_size)
++        return false;
++    out.resize(length);
++    const uint64_t off =
++        static_cast<uint64_t>(piece_index) * torrent.info.piece_length + begin;
++    return read_range(off, out.data(), length);
++}
+ 
+-        remain -= to_read;
+-        buff_offset += to_read;
+-        piece_global_offset += to_read;
+-        it++;
+-    }
++std::vector<uint8_t> TorrentState::get_piece_by_index(size_t index) const {
++    std::vector<uint8_t> buffer;
++    read_block(index, 0, pieces[index].total_size, buffer);
+     return buffer;
+ }
+ 
+diff --git a/include/torrent.hpp b/include/torrent.hpp
+index 1e658b3..3683ff7 100644
+--- a/include/torrent.hpp
++++ b/include/torrent.hpp
+@@ -1,6 +1,7 @@
+ #ifndef INCLUDE_TORRENT_HPP_
+ #define INCLUDE_TORRENT_HPP_
+ #include <array>
++#include <atomic>
+ #include <algorithm>
+ #include <iomanip>
+ #include <iostream>
+@@ -56,7 +57,7 @@ struct PieceStatus {
+     std::mutex mut;
+     // Verifying добавлен в конец, чтобы не менять числовые значения в старых .state
+     enum class State : uint8_t { Missing, Downloading, Done, Verifying } state = State::Missing;
+-    // Соединение (PeerConn2*), которое сейчас качает этот кусок. Нужно, чтобы блоки
++    // Соединение (PeerConn*), которое сейчас качает этот кусок. Нужно, чтобы блоки
+     // от других пиров / запоздавшие блоки не мешались в чужой буфер.
+     const void *owner = nullptr;
+     std::vector<uint8_t> buffer;
+@@ -174,6 +175,19 @@ struct TorrentState {
+     bool try_load(fs::path file);
+     // отдача
+     std::vector<uint8_t> get_piece_by_index(size_t index) const;
++
++    /// Читает/пишет произвольный диапазон торрента (в глобальных смещениях), даже
++    /// если он пересекает границы файлов. Единственное место, где обходятся файлы.
++    /// Возвращают false при ошибке ввода-вывода или дыре в раскладке файлов.
++    bool read_range(uint64_t offset, uint8_t *out, size_t len) const;
++    bool write_range(uint64_t offset, const uint8_t *data, size_t len);
++    /// Блок внутри куска (для ответа на Request). false если вышли за границы.
++    bool read_block(size_t piece_index, uint32_t begin, uint32_t length,
++                    std::vector<uint8_t> &out) const;
++
++    // Счётчики для трекера и (потом) для UI
++    std::atomic<uint64_t> uploaded_bytes{0}; // отдано пирам (payload)
++    std::atomic<uint64_t> received_bytes{0}; // получено от пиров (payload, включая брак)
+     void clear_downloading_pieces();
+     uint64_t downloaded() const;
+ 
+diff --git a/include/wire.hpp b/include/wire.hpp
+new file mode 100644
+index 0000000..c8a66b9
+--- /dev/null
++++ b/include/wire.hpp
+@@ -0,0 +1,95 @@
++#ifndef INCLUDE_WIRE_HPP_
++#define INCLUDE_WIRE_HPP_
++// Формат сообщений BitTorrent peer wire protocol -- ОДНО место для сборки.
++// (Разбор входящих сообщений -- read_wire_message() в async.cpp.)
++// Раньше PeerConn2 и SeedConn собирали и разбирали сообщения каждый по-своему.
++#include <array>
++#include <string>
++#include "torrent.hpp"
++
++namespace wire {
++
++constexpr uint32_t BLOCK_SIZE = 16384; // стандартный размер блока
++
++inline std::string simple(MessageType t) {
++    std::string s = u32_to_str(1);
++    s += static_cast<char>(t);
++    return s;
++}
++inline std::string choke() { return simple(MessageType::Choke); }
++inline std::string unchoke() { return simple(MessageType::Unchoke); }
++inline std::string interested() { return simple(MessageType::Interested); }
++inline std::string not_interested() { return simple(MessageType::Not_Interested); }
++inline std::string keep_alive() { return std::string(4, '\0'); }
++
++inline std::string have(uint32_t index) {
++    std::string s = u32_to_str(5);
++    s += static_cast<char>(MessageType::Have);
++    s += u32_to_str(index);
++    return s;
++}
++
++/// bits -- уже упакованный bitfield (первый кусок -- старший бит первого байта)
++inline std::string bitfield(const std::string &bits) {
++    std::string s = u32_to_str(static_cast<uint32_t>(1 + bits.size()));
++    s += static_cast<char>(MessageType::Bitfield);
++    s += bits;
++    return s;
++}
++
++inline std::string request(uint32_t index, uint32_t begin, uint32_t length) {
++    std::string s = u32_to_str(13);
++    s += static_cast<char>(MessageType::Request);
++    s += u32_to_str(index);
++    s += u32_to_str(begin);
++    s += u32_to_str(length);
++    return s;
++}
++
++inline std::string piece(uint32_t index, uint32_t begin, const uint8_t *data,
++                         size_t len) {
++    std::string s;
++    s.reserve(13 + len);
++    s += u32_to_str(static_cast<uint32_t>(9 + len));
++    s += static_cast<char>(MessageType::Piece);
++    s += u32_to_str(index);
++    s += u32_to_str(begin);
++    s.append(reinterpret_cast<const char *>(data), len);
++    return s;
++}
++
++/// Наш handshake: 68 байт.
++inline std::string handshake(const std::array<uint8_t, 20> &info_hash,
++                             const std::string &peer_id) {
++    std::string hs;
++    hs.reserve(68);
++    hs += static_cast<char>(19);
++    hs += "BitTorrent protocol";
++    hs += std::string(8, '\0');
++    // reserved-байты -- это hs[20..27]; hs[0..19] это длина + "BitTorrent protocol".
++#ifdef DHT_ENABLED
++    hs[20 + 7] |= 0x01; // BEP 5: DHT
++#endif
++#ifdef PEX_ENABLED
++    hs[20 + 5] |= 0x10; // BEP 10: extension protocol (нужен для PEX)
++#endif
++    hs.append(reinterpret_cast<const char *>(info_hash.data()), 20);
++    hs += peer_id;
++    return hs;
++}
++
++/// Проверка чужого handshake (68 байт): протокол совпадает?
++inline bool handshake_protocol_ok(const uint8_t *hs) {
++    return hs[0] == 19 && std::string(reinterpret_cast<const char *>(hs + 1), 19) ==
++                              "BitTorrent protocol";
++}
++/// info_hash из чужого handshake
++inline std::array<uint8_t, 20> handshake_info_hash(const uint8_t *hs) {
++    std::array<uint8_t, 20> h;
++    std::copy(hs + 28, hs + 48, h.begin());
++    return h;
++}
++
++} // namespace wire
++
++#endif // INCLUDE_WIRE_HPP_
+diff --git a/src/main.cpp b/src/main.cpp
+index ced1780..073fc98 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -23,6 +23,9 @@ int main(int argc, char **argv) {
+         if (arg == "-d") {
+             spdlog::set_level(spdlog::level::debug);
+         }
++        if (arg == "--no-seed") { // выйти сразу после скачивания
++            app.seed = false;
++        }
+         if (arg == "-t" || arg == "--torrent") {
+             if (i + 1 >= argc) {
+                 throw std::runtime_error("GDE TORRENT SUKA");

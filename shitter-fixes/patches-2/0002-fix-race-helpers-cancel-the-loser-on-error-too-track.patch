@@ -1,0 +1,136 @@
+From fc9c21dbff3a59c2c423889dcfb5d5646bf31a76 Mon Sep 17 00:00:00 2001
+From: "Claude (patches)" <noreply@example.com>
+Date: Sun, 15 Nov 2026 07:07:49 +0000
+Subject: [PATCH 2/3] fix: race helpers (cancel the loser on error too),
+ tracker request timeout
+
+asio's operator|| cancels the other branch only if the first one finished
+SUCCESSFULLY. If a branch throws (EOF, connection reset) the sibling is not
+cancelled and the whole group waits for it. With recv_message_timeout this meant
+a peer that closed the connection was noticed only when the idle timer fired
+(180 s after the timeout fix), keeping its slot and its piece occupied.
+
+race::first_of / race::with_timeout are built on parallel_group(wait_for_one):
+the first branch to finish, by value or by exception, cancels the other and its
+exception is rethrown immediately. Verified with a standalone test.
+
+Also: AsyncHttpConn::async_get now has an overall 20 s timeout (resolve +
+connect + response); a hung tracker used to stall announces and shutdown.
+---
+ include/protocol.hpp | 13 ++++++++
+ include/race.hpp     | 71 ++++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 84 insertions(+)
+ create mode 100644 include/race.hpp
+
+diff --git a/include/protocol.hpp b/include/protocol.hpp
+index 5934b6b..ec76136 100644
+--- a/include/protocol.hpp
++++ b/include/protocol.hpp
+@@ -7,6 +7,7 @@
+ #include <algorithm>
+ #include <cctype>
+ #include "asio.hpp"
++#include "race.hpp"
+ #include "asio/ssl.hpp"
+ #include "spdlog/spdlog.h"
+ using tcp = asio::ip::tcp;
+@@ -145,7 +146,19 @@ struct AsyncHttpConn {
+         co_return response{status_code == 200, status_code, std::move(body)};
+     }
+ 
++    // Общий таймаут на весь запрос к трекеру (резолв + подключение + ответ): без него
++    // зависший трекер подвешивал и обычный announce, и корректное завершение.
+     awaitable<response> async_get(std::string path) {
++        auto r = co_await race::with_timeout(async_get_impl(std::move(path)),
++                                             std::chrono::seconds(20));
++        if (!r) {
++            spdlog::error("Tracker request timed out");
++            co_return response{false, 0, "tracker request timed out"};
++        }
++        co_return std::move(*r);
++    }
++
++    awaitable<response> async_get_impl(std::string path) {
+         spdlog::debug("CALL async_get ");
+         if (protocol == "udp") {
+             spdlog::error("UDP trackers are not supported yet ({})", host);
+diff --git a/include/race.hpp b/include/race.hpp
+new file mode 100644
+index 0000000..e525526
+--- /dev/null
++++ b/include/race.hpp
+@@ -0,0 +1,71 @@
++#ifndef INCLUDE_RACE_HPP_
++#define INCLUDE_RACE_HPP_
++// Вспомогательные "гонки" корутин.
++//
++// Почему не operator|| из asio::experimental::awaitable_operators: он отменяет
++// соседнюю ветку, только если первая завершилась УСПЕШНО. Если ветка бросила
++// исключение (обрыв соединения, EOF, ошибка записи), соседняя не отменяется и вся
++// группа висит, пока та не закончится сама. На практике: пир закрыл соединение, а
++// мы узнавали об этом только по таймауту (минуты).
++// Здесь первая завершившаяся ветка (хоть успехом, хоть исключением) отменяет вторую.
++#include <chrono>
++#include <exception>
++#include <optional>
++#include <type_traits>
++#include <asio/experimental/parallel_group.hpp>
++#include "asio.hpp"
++
++namespace race {
++
++/// Выполняет a и b параллельно. Возвращается, когда завершилась любая из них,
++/// вторая отменяется. Исключение первой завершившейся пробрасывается.
++inline asio::awaitable<void> first_of(asio::awaitable<void> a, asio::awaitable<void> b) {
++    auto ex = co_await asio::this_coro::executor;
++    auto [order, ea, eb] =
++        co_await asio::experimental::make_parallel_group(
++            asio::co_spawn(ex, std::move(a), asio::deferred),
++            asio::co_spawn(ex, std::move(b), asio::deferred))
++            .async_wait(asio::experimental::wait_for_one(), asio::use_awaitable);
++    std::exception_ptr e = order[0] == 0 ? ea : eb;
++    if (e)
++        std::rethrow_exception(e);
++}
++
++/// Выполняет op с ограничением по времени. Для T != void возвращает optional
++/// (nullopt -- время вышло), для void возвращает bool (false -- время вышло).
++/// Исключение op пробрасывается сразу, не дожидаясь таймера.
++template <typename T>
++auto with_timeout(asio::awaitable<T> op, std::chrono::steady_clock::duration d)
++    -> asio::awaitable<std::conditional_t<std::is_void_v<T>, bool, std::optional<T>>> {
++    auto ex = co_await asio::this_coro::executor;
++    asio::steady_timer timer(ex, d);
++    if constexpr (std::is_void_v<T>) {
++        auto [order, e_op, ec] =
++            co_await asio::experimental::make_parallel_group(
++                asio::co_spawn(ex, std::move(op), asio::deferred),
++                timer.async_wait(asio::deferred))
++                .async_wait(asio::experimental::wait_for_one(), asio::use_awaitable);
++        if (order[0] == 0) {
++            if (e_op)
++                std::rethrow_exception(e_op);
++            co_return true;
++        }
++        co_return false;
++    } else {
++        auto [order, e_op, r_op, ec] =
++            co_await asio::experimental::make_parallel_group(
++                asio::co_spawn(ex, std::move(op), asio::deferred),
++                timer.async_wait(asio::deferred))
++                .async_wait(asio::experimental::wait_for_one(), asio::use_awaitable);
++        if (order[0] == 0) {
++            if (e_op)
++                std::rethrow_exception(e_op);
++            co_return std::optional<T>(std::move(r_op));
++        }
++        co_return std::nullopt;
++    }
++}
++
++} // namespace race
++
++#endif // INCLUDE_RACE_HPP_
+-- 
+2.43.0
+

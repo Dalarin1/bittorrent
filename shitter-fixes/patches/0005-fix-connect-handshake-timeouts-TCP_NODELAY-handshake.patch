@@ -1,0 +1,96 @@
+From 0842b1ed2099c0d880c10086272166e257ab2b96 Mon Sep 17 00:00:00 2001
+From: "Claude (patches)" <noreply@example.com>
+Date: Wed, 11 Nov 2026 11:21:48 +0000
+Subject: [PATCH 05/11] fix: connect/handshake timeouts, TCP_NODELAY, handshake
+ reserved-bit offsets
+
+- connect had no timeout, dead peers occupied a slot until the OS gave up.
+- handshake had no timeout.
+- TCP_NODELAY: we send many 17-byte requests.
+- DHT_ENABLED/PEX_ENABLED wrote into hs[7]/hs[4], i.e. into the
+  'BitTorrent protocol' string instead of the reserved bytes (hs[20..27]).
+---
+ include/async.cpp | 44 ++++++++++++++++++++++++++++++++++++++------
+ 1 file changed, 38 insertions(+), 6 deletions(-)
+
+diff --git a/include/async.cpp b/include/async.cpp
+index 1f5b9f1..7528a52 100644
+--- a/include/async.cpp
++++ b/include/async.cpp
+@@ -10,12 +10,31 @@ using namespace std::chrono_literals;
+ // спецификации приходит раз в ~2 минуты. Раньше тут было 3 секунды, из-за чего
+ // почти любое соединение рвалось, не успев начать раздачу.
+ static constexpr auto PEER_IDLE_TIMEOUT = 180s;
++// Без этих таймаутов мёртвый пир из списка трекера держит слот минуты
++// (системный таймаут connect: ~2 мин на Linux, ~21 с на Windows).
++static constexpr auto CONNECT_TIMEOUT = 10s;
++static constexpr auto HANDSHAKE_TIMEOUT = 15s;
+ 
+ awaitable<AsyncConn> AsyncConn::connect(asio::io_context &ctx, Peer peer) {
+     AsyncConn c(ctx);
+     asio::ip::tcp::endpoint ep(asio::ip::address_v4(peer.ntohl_ip()), peer.port);
+ 
+-    co_await c.sock.async_connect(ep, asio::use_awaitable);
++    auto timer = asio::steady_timer(co_await asio::this_coro::executor);
++    timer.expires_after(CONNECT_TIMEOUT);
++
++    auto result = co_await ([&]() -> awaitable<bool> {
++        co_await c.sock.async_connect(ep, asio::use_awaitable);
++        co_return true;
++    }() || [&]() -> awaitable<bool> {
++        co_await timer.async_wait(asio::use_awaitable);
++        co_return false;
++    }());
++    if (result.index() == 1) {
++        throw std::runtime_error("connect timeout");
++    }
++
++    // запросы по 17 байт -- без этого Nagle склеивает/задерживает их
++    c.sock.set_option(asio::ip::tcp::no_delay(true));
+     co_return std::move(c);
+ }
+ 
+@@ -53,12 +72,15 @@ awaitable<bool> PeerConn2::do_handshake() {
+     hs += std::string(8, '\0');
+ 
+     // if DHT
++    // reserved-байты -- это hs[20..27]; hs[0..19] это длина + "BitTorrent protocol".
++    // Раньше тут было hs[7] / hs[4], то есть портилась строка протокола и
++    // хендшейк отвергался бы всеми пирами.
+ #ifdef DHT_ENABLED
+-    hs[7] = 0x01;
++    hs[20 + 7] |= 0x01; // BEP 5: DHT
+ #endif
+     // if FPEX
+ #ifdef PEX_ENABLED
+-    hs[4] = 0x04;
++    hs[20 + 5] |= 0x10; // BEP 10: extension protocol (нужен для PEX)
+ #endif
+ 
+     for (int i = 0; i < 20; i++)
+@@ -325,9 +347,19 @@ awaitable<void> PeerConn2::run() {
+     // при любом выходе (ошибка, таймаут, отмена) отдаём недокачанный кусок обратно
+     defer({ release_current_piece(); });
+ 
+-    if (!co_await do_handshake()) {
+-        spdlog::warn("[{}] Handshake failed", peer.str());
+-        co_return;
++    {
++        auto hs_timer = asio::steady_timer(co_await asio::this_coro::executor);
++        hs_timer.expires_after(HANDSHAKE_TIMEOUT);
++        auto hs = co_await ([&]() -> awaitable<bool> {
++            co_return co_await do_handshake();
++        }() || [&]() -> awaitable<bool> {
++            co_await hs_timer.async_wait(asio::use_awaitable);
++            co_return false;
++        }());
++        if (hs.index() == 1 || !std::get<0>(hs)) {
++            spdlog::warn("[{}] Handshake failed or timed out", peer.str());
++            co_return;
++        }
+     }
+     spdlog::info("[{}] Handshake OK", peer.str());
+ 
+-- 
+2.43.0
+

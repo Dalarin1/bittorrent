@@ -1,0 +1,153 @@
+From 0b510539c1c07c6509a58b380133c9eb26809ade Mon Sep 17 00:00:00 2001
+From: "Claude (patches)" <noreply@example.com>
+Date: Sat, 14 Nov 2026 14:23:56 +0000
+Subject: [PATCH 1/3] refactor(storage): read_range/write_range/read_block,
+ upload/receive counters
+
+One place that walks the torrent's files for both reading and writing
+(previously two copies of the same loop: handle_piece and get_piece_by_index).
+read_block() reads just the requested 16 KiB instead of the whole piece, which
+the upload path needs (the old seeder re-read the entire piece for every block).
+Adds atomic uploaded_bytes / received_bytes for the tracker and the future UI.
+---
+ include/torrent.cpp | 86 ++++++++++++++++++++++++++++++---------------
+ include/torrent.hpp | 14 ++++++++
+ 2 files changed, 71 insertions(+), 29 deletions(-)
+
+diff --git a/include/torrent.cpp b/include/torrent.cpp
+index 027edb2..6fdcd52 100644
+--- a/include/torrent.cpp
++++ b/include/torrent.cpp
+@@ -476,40 +476,68 @@ bool TorrentState::try_load(fs::path filepath) {
+ }
+ 
+ // --- get_piece_by_index
+-std::vector<uint8_t> TorrentState::get_piece_by_index(size_t index) const {
+-    uint64_t piece_global_offset = index * torrent.info.piece_length;
+-    uint64_t remain = pieces[index].total_size;
+-    std::vector<uint8_t> buffer(remain);
+-    uint64_t buff_offset = 0;
+-
+-    // найти первый файл, с оффсетом <= оффсета куска
+-    auto it = torfiles.lower_bound(piece_global_offset);
+-    if (it != torfiles.begin()) {
+-        --it;
++bool TorrentState::read_range(uint64_t offset, uint8_t *out, size_t len) const {
++    // первый файл с global_offset > offset, нам нужен предыдущий
++    auto it = torfiles.upper_bound(offset);
++    if (it == torfiles.begin())
++        return false;
++    --it;
++    while (len > 0) {
++        if (it == torfiles.end())
++            return false;
++        TorFile &tf = **it;
++        if (offset < tf.global_offset || offset >= tf.global_offset + tf.size)
++            return false; // дыра в раскладке (не должно быть)
++        const uint64_t file_off = offset - tf.global_offset;
++        const size_t n = static_cast<size_t>(std::min<uint64_t>(len, tf.size - file_off));
++        if (!tf.descriptor.read(reinterpret_cast<char *>(out), n, file_off))
++            return false;
++        offset += n;
++        out += n;
++        len -= n;
++        ++it;
+     }
++    return true;
++}
+ 
+-    while (remain > 0 && it != torfiles.end()) {
++bool TorrentState::write_range(uint64_t offset, const uint8_t *data, size_t len) {
++    auto it = torfiles.upper_bound(offset);
++    if (it == torfiles.begin())
++        return false;
++    --it;
++    while (len > 0) {
++        if (it == torfiles.end())
++            return false;
+         TorFile &tf = **it;
+-        size_t file_offset = piece_global_offset - tf.global_offset;
+-        size_t to_read = std::min(remain, (uint64_t)(tf.size - file_offset));
++        if (offset < tf.global_offset || offset >= tf.global_offset + tf.size)
++            return false;
++        const uint64_t file_off = offset - tf.global_offset;
++        const size_t n = static_cast<size_t>(std::min<uint64_t>(len, tf.size - file_off));
++        if (!tf.descriptor.write(reinterpret_cast<const char *>(data), n, file_off))
++            return false;
++        offset += n;
++        data += n;
++        len -= n;
++        ++it;
++    }
++    return true;
++}
+ 
+-#ifdef USING_SFILE
+-        tf.descriptor.read(reinterpret_cast<char *>(buffer.data() + buff_offset), to_read,
+-                           file_offset);
+-#else
+-        {
+-            std::lock_guard<std::mutex> lock(tf.mut);
+-            tf.descriptor.seekp(file_offset, std::ios::beg);
+-            tf.descriptor.read(reinterpret_cast<char *>(buffer.data() + buff_offset),
+-                               to_read);
+-        }
+-#endif
++bool TorrentState::read_block(size_t piece_index, uint32_t begin, uint32_t length,
++                              std::vector<uint8_t> &out) const {
++    if (piece_index >= pieces.size())
++        return false;
++    if (static_cast<uint64_t>(begin) + length > pieces[piece_index].total_size)
++        return false;
++    out.resize(length);
++    const uint64_t off =
++        static_cast<uint64_t>(piece_index) * torrent.info.piece_length + begin;
++    return read_range(off, out.data(), length);
++}
+ 
+-        remain -= to_read;
+-        buff_offset += to_read;
+-        piece_global_offset += to_read;
+-        it++;
+-    }
++std::vector<uint8_t> TorrentState::get_piece_by_index(size_t index) const {
++    std::vector<uint8_t> buffer;
++    read_block(index, 0, pieces[index].total_size, buffer);
+     return buffer;
+ }
+ 
+diff --git a/include/torrent.hpp b/include/torrent.hpp
+index 1e658b3..ec874b3 100644
+--- a/include/torrent.hpp
++++ b/include/torrent.hpp
+@@ -1,6 +1,7 @@
+ #ifndef INCLUDE_TORRENT_HPP_
+ #define INCLUDE_TORRENT_HPP_
+ #include <array>
++#include <atomic>
+ #include <algorithm>
+ #include <iomanip>
+ #include <iostream>
+@@ -174,6 +175,19 @@ struct TorrentState {
+     bool try_load(fs::path file);
+     // отдача
+     std::vector<uint8_t> get_piece_by_index(size_t index) const;
++
++    /// Читает/пишет произвольный диапазон торрента (в глобальных смещениях), даже
++    /// если он пересекает границы файлов. Единственное место, где обходятся файлы.
++    /// Возвращают false при ошибке ввода-вывода или дыре в раскладке файлов.
++    bool read_range(uint64_t offset, uint8_t *out, size_t len) const;
++    bool write_range(uint64_t offset, const uint8_t *data, size_t len);
++    /// Блок внутри куска (для ответа на Request). false если вышли за границы.
++    bool read_block(size_t piece_index, uint32_t begin, uint32_t length,
++                    std::vector<uint8_t> &out) const;
++
++    // Счётчики для трекера и (потом) для UI
++    std::atomic<uint64_t> uploaded_bytes{0}; // отдано пирам (payload)
++    std::atomic<uint64_t> received_bytes{0}; // получено от пиров (payload, включая брак)
+     void clear_downloading_pieces();
+     uint64_t downloaded() const;
+ 
+-- 
+2.43.0
+

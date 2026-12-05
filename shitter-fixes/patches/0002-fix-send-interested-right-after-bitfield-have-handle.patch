@@ -1,0 +1,84 @@
+From 1165e53e29350d72bf64e8fbd2e180e0b0b34e9d Mon Sep 17 00:00:00 2001
+From: "Claude (patches)" <noreply@example.com>
+Date: Tue, 10 Nov 2026 16:15:07 +0000
+Subject: [PATCH 02/11] fix: send 'interested' right after bitfield/have,
+ handle Have without bitfield
+
+Previously 'interested' was only sent after an Unchoke. Most clients never
+unchoke a peer that is not interested, so we only downloaded from the few
+that unchoke everybody.
+Also: Have from a peer that never sent a bitfield was ignored forever.
+---
+ include/async.cpp | 45 +++++++++++++++++++++++++++++++--------------
+ 1 file changed, 31 insertions(+), 14 deletions(-)
+
+diff --git a/include/async.cpp b/include/async.cpp
+index d19621a..2f4846a 100644
+--- a/include/async.cpp
++++ b/include/async.cpp
+@@ -347,15 +347,29 @@ awaitable<void> PeerConn2::run() {
+             }
+             break;
+ 
+-        case MessageType::Have:
+-            if (msg.index < bitfield.size() && !bitfield[msg.index]) {
++        case MessageType::Have: {
++            // Пир мог не прислать bitfield (у него ничего не было) -- тогда
++            // раньше Have молча игнорировался и мы никогда не узнавали о его кусках.
++            const size_t total = torrent_state.pieces.size();
++            if (bitfield.size() < total) {
++                bitfield.resize(total, false);
++                downloaded.resize(total, false);
++            }
++            if (msg.index < total && !bitfield[msg.index]) {
+                 bitfield[msg.index] = true;
+-                downloaded[msg.index] =
+-                    torrent_state.pieces[msg.index].state != PieceStatus::State::Missing;
+-                // std::lock_guard lock(torrent_state.pieces_mutex);
+-                // torrent_state.piece_orderer.counts[msg.index]++;
++                const bool we_need_it =
++                    torrent_state.pieces[msg.index].state == PieceStatus::State::Missing;
++                downloaded[msg.index] = !we_need_it;
++                if (we_need_it) {
++                    downloaded_all_what_can = false;
++                    if (!am_interested) {
++                        am_interested = true;
++                        co_await send_interested();
++                    }
++                }
+             }
+             break;
++        }
+ 
+         case MessageType::Bitfield:
+             // убираем старый вклад если был
+@@ -383,15 +397,18 @@ awaitable<void> PeerConn2::run() {
+             if (bitfield == downloaded) {
+                 downloaded_all_what_can = true;
+                 break;
+-            } else {
+-                if (!peer_choking && !am_interested) {
+-                    spdlog::info("[{}] Got bitfield", peer.str());
+-                    co_await send_interested();
+-                    co_await request_next_piece();
+-                    am_interested = true;
+-                }
+-                break;
+             }
++            spdlog::info("[{}] Got bitfield", peer.str());
++            // Заявляем интерес сразу, не дожидаясь unchoke: большинство клиентов
++            // вообще не снимают choke с тех, кто не interested.
++            if (!am_interested) {
++                am_interested = true;
++                co_await send_interested();
++            }
++            if (!peer_choking) {
++                co_await request_next_piece();
++            }
++            break;
+             // {
+             //     std::lock_guard lock(torrent_state.pieces_mutex);
+             //     torrent_state.piece_orderer.add_bitfield(bitfield);
+-- 
+2.43.0
+
