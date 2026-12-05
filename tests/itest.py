@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Интеграционные тесты: настоящий бинарник против поддельного трекера и пиров."""
-import socket, struct, threading, hashlib, os, random, subprocess, time, signal, sys, shutil
+import socket, struct, threading, hashlib, os, random, subprocess, time, signal, sys
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import http.server, urllib.parse
 
-BIN = os.environ.get('SHITTER_BIN', '/tmp/shitter_bin')
+BIN = Path(os.environ.get('SHITTER_BIN', 'build/main')).resolve()
 PL = 16384
 FILES = [('a.bin', 10000), ('empty.txt', 0), ('b.bin', 30000)]
 rnd = random.Random(1)
@@ -75,7 +77,6 @@ def req(i, b, l): return msg(6, struct.pack('>III', i, b, l))
 
 # ---------------- окружение ----------------
 def setup(workdir, have):
-    shutil.rmtree(workdir, ignore_errors=True)
     os.makedirs(workdir + '/dest')
     open(workdir + '/good.torrent', 'wb').write(TORRENT)
     buf = bytearray(40000)
@@ -112,9 +113,9 @@ def files_match(workdir):
     return got == DATA
 
 # ====================== сценарий 1: входящее, раздача ======================
-def scenario_seed_incoming():
+def scenario_seed_incoming(wd):
     print('SCENARIO 1: раздача входящему пиру')
-    wd = '/tmp/it/w1'; setup(wd, {0, 1, 2})
+    setup(wd, {0, 1, 2})
     tr = Tracker(); p = start(wd)
     try:
         check(wait_log(wd, 'Listening for incoming'), 'listener запущен')
@@ -161,9 +162,9 @@ def scenario_seed_incoming():
         stop(p, 3); tr.stop()
 
 # ====================== сценарий 2: исходящее, скачивание+отдача, Have ======================
-def scenario_outgoing_bidir():
+def scenario_outgoing_bidir(wd):
     print('SCENARIO 2: исходящее соединение (качаем и отдаём), рассылка Have')
-    wd = '/tmp/it/w2'; setup(wd, {2})
+    setup(wd, {2})
     srv = socket.socket(); srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     srv.bind(('127.0.0.1', 7000)); srv.listen(1)
     tr = Tracker(peers=[('127.0.0.1', 7000)])
@@ -244,9 +245,9 @@ def scenario_outgoing_bidir():
         stop(p, 3); tr.stop(); srv.close()
 
 # ====================== сценарий 3: --no-seed ======================
-def scenario_no_seed():
+def scenario_no_seed(wd):
     print('SCENARIO 3: --no-seed завершает программу после скачивания')
-    wd = '/tmp/it/w3'; setup(wd, set())
+    setup(wd, set())
     srv = socket.socket(); srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     srv.bind(('127.0.0.1', 7000)); srv.listen(1)
     tr = Tracker(peers=[('127.0.0.1', 7000)])
@@ -278,9 +279,9 @@ def scenario_no_seed():
 
 
 # ====================== сценарий 4: пир пропал, держа кусок ======================
-def scenario_dead_peer():
+def scenario_dead_peer(wd):
     print('SCENARIO 4: пир оборвал соединение с занятым куском -- другой пир его подхватывает')
-    wd = '/tmp/it/w4'; setup(wd, set())
+    setup(wd, set())
     sa = socket.socket(); sa.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); sa.bind(('127.0.0.1', 7000)); sa.listen(1)
     sb = socket.socket(); sb.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); sb.bind(('127.0.0.1', 7001)); sb.listen(1)
     tr = Tracker(peers=[('127.0.0.1', 7000), ('127.0.0.1', 7001)])
@@ -326,8 +327,9 @@ def scenario_dead_peer():
 
 if __name__ == '__main__':
     which = sys.argv[1:] or ['1', '2', '3', '4']
-    for w in which:
-        {'1': scenario_seed_incoming, '2': scenario_outgoing_bidir, '3': scenario_no_seed, '4': scenario_dead_peer}[w]()
-        time.sleep(1.0)
+    with TemporaryDirectory(prefix='bittorrent-itest-') as tmp:
+        for w in which:
+            {'1': scenario_seed_incoming, '2': scenario_outgoing_bidir, '3': scenario_no_seed, '4': scenario_dead_peer}[w](os.path.join(tmp, 'w' + w))
+            time.sleep(1.0)
     print(f'\nRESULT: {ok_count} ok, {fail_count} failed')
     sys.exit(1 if fail_count else 0)

@@ -7,3 +7,7 @@ build.bat
 todo.md
 *.state
 *.torrent
+
+/build/
+/main
+/lib/libspdlog.a

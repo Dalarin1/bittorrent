@@ -1,54 +1,20 @@
-import os
-import time
+"""Build the client with CMake from any working directory."""
 
-st = time.time()
-cpp_files = []
-folders = ["include", "src"]
-for folder in folders:
-    for entry in os.scandir(folder):
-        if entry.is_file() and entry.name.endswith(".cpp"):
-                cpp_files.append(entry.path)
+import subprocess
+from pathlib import Path
 
-compiler = "g++"
-executable = "main.exe"
-inludes = "-I include"
 
-libraries = []
-# windows
-if os.name == 'nt':
-    libraries = [
-        "-lws2_32",
-        "-lsecur32",
-        "-lshlwapi",
-        "-lcrypt32",
-        "-l:libspdlog.a",
-        "-lbcrypt",
-        "-lmswsock",
-        "-lssl",
-        "-lcrypto",
-    ]
-    
-# posix / java
-else :
-    libraries = [
-        "-lcrypto",
-        "-lssl"
-    ]    
-    executable = executable[:-4]
-flags = [
-    "-std=c++20",
-    "-O2",
-    "-Wall",
-    "-Wextra",
-    "-g",
-    # "-L lib",
-    # "-DSPDLOG_COMPILED_LIB",
-    "-lspdlog",
-]
+def main():
+    source_dir = Path(__file__).resolve().parent
+    build_dir = source_dir / "build"
+    try:
+        subprocess.run(["cmake", "-S", str(source_dir), "-B", str(build_dir)], check=True)
+        subprocess.run(["cmake", "--build", str(build_dir), "--parallel", "2"], check=True)
+    except FileNotFoundError as error:
+        raise SystemExit("CMake is required. See README.md for build dependencies.") from error
+    except subprocess.CalledProcessError as error:
+        raise SystemExit(error.returncode) from error
 
-command = f"{compiler} {' '.join(cpp_files)} {inludes} {' '.join(libraries)} {' '.join(flags)} -o {executable}"
-print(command)
 
-os.system(command)
-
-print(time.time() - st)
+if __name__ == "__main__":
+    main()
