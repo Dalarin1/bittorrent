@@ -65,8 +65,6 @@ struct PieceStatus {
     uint32_t downloaded = 0;
     uint32_t total_size = 0;
 
-    std::chrono::steady_clock::time_point last_interacted;
-
     bool operator==(const PieceStatus &other) const {
         return state == other.state && buffer == other.buffer &&
                downloaded == other.downloaded && total_size == other.total_size;
@@ -178,7 +176,6 @@ struct TorrentState {
     // Счётчики для трекера и (потом) для UI
     std::atomic<uint64_t> uploaded_bytes{0}; // отдано пирам (payload)
     std::atomic<uint64_t> received_bytes{0}; // получено от пиров (payload, включая брак)
-    void clear_downloading_pieces();
     uint64_t downloaded() const;
 
   private:

@@ -114,7 +114,6 @@ struct Downloader {
         spawn_new_peers();
 
         asio::steady_timer timer(ctx);
-        auto last_clear = std::chrono::steady_clock::now();
 
         while (!stop_requested) {
             timer.expires_after(asio::chrono::seconds(1));
@@ -150,15 +149,6 @@ struct Downloader {
                 if (progress_elapsed > 40) {
                     reconnect_peers();
                     last_progress = now; // сбрасываем таймер
-                }
-
-                // проверка зависших кусков
-                auto clear_elapsed =
-                    std::chrono::duration_cast<std::chrono::seconds>(now - last_clear)
-                        .count();
-                if (clear_elapsed > 30) {
-                    ts.clear_downloading_pieces();
-                    last_clear = now;
                 }
             }
 

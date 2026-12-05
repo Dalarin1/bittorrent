@@ -48,6 +48,14 @@ if(BUILD_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
             "${Python3_EXECUTABLE}" -u "${PROJECT_SOURCE_DIR}/tests/itest.py")
     set_tests_properties(bittorrent.integration PROPERTIES TIMEOUT 150)
 
+    foreach(scenario IN ITEMS window choke disconnect bad_hash timeout)
+        add_test(NAME bittorrent.blocks.${scenario}
+            COMMAND "${CMAKE_COMMAND}" -E env "SHITTER_BIN=$<TARGET_FILE:main>"
+                "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/test_block_requests.py"
+                "${scenario}")
+        set_tests_properties(bittorrent.blocks.${scenario} PROPERTIES TIMEOUT 65)
+    endforeach()
+
     add_test(NAME bittorrent.metainfo
         COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/test_metainfo.py"
             "$<TARGET_FILE:main>")

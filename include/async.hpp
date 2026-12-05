@@ -71,9 +71,7 @@ struct PeerConn {
     bool peer_interested = false;
 
     std::vector<bool> bitfield{};
-    std::vector<bool> downloaded{};
     bool downloaded_all_what_can = false;
-    int current_piece = -1; // кусок, который мы сейчас качаем у этого пира
     bool nothing_to_do = false; // закрыли, потому что друг другу не нужны
 
     // статистика (для choker'а и UI)
@@ -86,7 +84,7 @@ struct PeerConn {
     // очередь исходящих сообщений
     struct Out {
         std::string data;
-        bool is_piece = false; // ответ на Request: его можно отменить (Cancel/choke)
+        enum class Kind { Control, DownloadRequest, UploadBlock } kind = Kind::Control;
         uint32_t index = 0, begin = 0, length = 0;
     };
     std::deque<Out> out_queue;
@@ -117,14 +115,24 @@ struct PeerConn {
     /// Убрать из очереди ещё не отправленный блок (Cancel от пира)
     void cancel_queued(uint32_t index, uint32_t begin, uint32_t length);
 
-    void release_current_piece();
     /// true, если пир уже имеет все куски торрента
     bool peer_is_seed() const;
 
-    /// Просит у пира следующий кусок, если он нужен и можно (пир нас не choke'ает).
-    void try_request();
-
   private:
+    struct BlockRequest {
+        uint32_t begin;
+        uint32_t length;
+        std::chrono::steady_clock::time_point deadline;
+        bool sent = false;
+    };
+    int current_piece = -1;
+    uint32_t next_request_offset = 0;
+    std::vector<BlockRequest> outstanding;
+
+    void try_request();
+    void fill_request_window();
+    void release_current_piece();
+    std::vector<BlockRequest>::iterator find_request(uint32_t begin);
     void push_out(Out o);
     awaitable<bool> do_handshake();
     awaitable<std::optional<Message>> recv_message_timeout(std::chrono::seconds timeout);
@@ -135,7 +143,6 @@ struct PeerConn {
     void send_bitfield_if_any();
     void handle_piece(const Message &msg);
     void handle_request(const Message &msg);
-    bool request_next_piece();
 };
 
 #endif // INCLUDE_ASYNC_HPP_

@@ -12,6 +12,8 @@ static constexpr auto PEER_IDLE_TIMEOUT = 180s;
 // (системный таймаут connect: ~2 мин на Linux, ~21 с на Windows).
 static constexpr auto CONNECT_TIMEOUT = 10s;
 static constexpr auto HANDSHAKE_TIMEOUT = 15s;
+static constexpr size_t REQUEST_WINDOW = 8;
+static constexpr auto BLOCK_REQUEST_TIMEOUT = 30s;
 // Верхняя граница длины сообщения от пира (пир мог прислать 0xFFFFFFFF и заставить
 // нас выделить 4 ГБ).
 static constexpr uint32_t MAX_PEER_MESSAGE = 4 * 1024 * 1024;
@@ -212,7 +214,7 @@ void PeerConn::set_choking(bool choke) {
     if (choke) {
         // По протоколу choke отменяет все запросы пира: неотправленные блоки не шлём.
         for (auto it = out_queue.begin(); it != out_queue.end();) {
-            if (it->is_piece) {
+            if (it->kind == Out::Kind::UploadBlock) {
                 out_queue_bytes -= it->data.size();
                 it = out_queue.erase(it);
             } else {
@@ -228,7 +230,7 @@ void PeerConn::set_choking(bool choke) {
 
 void PeerConn::cancel_queued(uint32_t index, uint32_t begin, uint32_t length) {
     for (auto it = out_queue.begin(); it != out_queue.end(); ++it) {
-        if (it->is_piece && it->index == index && it->begin == begin &&
+        if (it->kind == Out::Kind::UploadBlock && it->index == index && it->begin == begin &&
             it->length == length) {
             out_queue_bytes -= it->data.size();
             out_queue.erase(it);
@@ -253,9 +255,17 @@ awaitable<void> PeerConn::writer() {
         out_queue.pop_front();
         out_queue_bytes -= o.data.size();
 
+        if (o.kind == Out::Kind::DownloadRequest) {
+            // A response can arrive while async_write is still completing.
+            auto request = find_request(o.begin);
+            if (request == outstanding.end() || current_piece != static_cast<int>(o.index))
+                continue;
+            request->sent = true;
+            request->deadline = std::chrono::steady_clock::now() + BLOCK_REQUEST_TIMEOUT;
+        }
         co_await conn.send(o.data);
         last_write = std::chrono::steady_clock::now();
-        if (o.is_piece) {
+        if (o.kind == Out::Kind::UploadBlock) {
             uploaded_to_peer += o.length;
             torrent_state.uploaded_bytes += o.length;
         }
@@ -273,24 +283,14 @@ awaitable<void> PeerConn::housekeeper() {
             enqueue(wire::keep_alive());
         }
 
-        // Если мы простаиваем, а у пира появилось что-то нужное (кусок освободили:
-        // другой пир отвалился/choke'нул нас/кусок завис), сами просим. Иначе
-        // простаивающее соединение узнает об этом только по входящему событию.
-        if (current_piece < 0 && !torrent_state.is_done() && !bitfield.empty()) {
-            const size_t n = std::min(bitfield.size(), torrent_state.pieces.size());
-            bool wants = false;
-            for (size_t i = 0; i < n && !wants; i++) {
-                wants = bitfield[i] && torrent_state.pieces[i].state == PieceStatus::State::Missing;
-            }
-            if (wants) {
-                downloaded_all_what_can = false;
-                if (!am_interested) {
-                    am_interested = true;
-                    send_interested();
-                }
-                try_request();
-            }
-        }
+        if (std::any_of(outstanding.begin(), outstanding.end(), [now](const BlockRequest &request) {
+                return request.deadline <= now;
+            }))
+            throw std::runtime_error("block request timed out");
+
+        // A piece can become available when another connection releases it.
+        if (current_piece < 0 && !bitfield.empty())
+            try_request();
 
         // Ни нам от пира, ни ему от нас ничего не нужно -- не держим слот.
         const bool useless =
@@ -305,11 +305,29 @@ awaitable<void> PeerConn::housekeeper() {
 
 // ───────────────────────────── состояние ─────────────────────────────
 
+std::vector<PeerConn::BlockRequest>::iterator PeerConn::find_request(uint32_t begin) {
+    return std::find_if(outstanding.begin(), outstanding.end(), [begin](const BlockRequest &request) {
+        return request.begin == begin;
+    });
+}
+
 void PeerConn::release_current_piece() {
-    if (current_piece >= 0) {
-        torrent_state.release_piece(static_cast<size_t>(current_piece), this);
-        current_piece = -1;
+    if (current_piece < 0)
+        return;
+
+    // Choke cancels requests already sent. Withdraw any still in the writer queue.
+    for (auto it = out_queue.begin(); it != out_queue.end();) {
+        if (it->kind == Out::Kind::DownloadRequest) {
+            out_queue_bytes -= it->data.size();
+            it = out_queue.erase(it);
+        } else {
+            ++it;
+        }
     }
+    torrent_state.release_piece(static_cast<size_t>(current_piece), this);
+    current_piece = -1;
+    next_request_offset = 0;
+    outstanding.clear();
 }
 
 bool PeerConn::peer_is_seed() const {
@@ -343,121 +361,95 @@ void PeerConn::on_exit() {
     }
 }
 
-bool PeerConn::request_next_piece() {
-    if (current_piece >= 0) {
-        return true; // уже что-то качаем у этого пира, не дублируем запросы
+void PeerConn::fill_request_window() {
+    const auto index = static_cast<uint32_t>(current_piece);
+    const auto total = torrent_state.pieces[index].total_size;
+    while (outstanding.size() < REQUEST_WINDOW && next_request_offset < total) {
+        const auto begin = next_request_offset;
+        const auto length = std::min(wire::BLOCK_SIZE, total - begin);
+        outstanding.push_back({begin, length,
+                               std::chrono::steady_clock::now() + BLOCK_REQUEST_TIMEOUT});
+        push_out({wire::request(index, begin, length), Out::Kind::DownloadRequest,
+                  index, begin, length});
+        next_request_offset += length;
     }
-    // выбор и пометка Downloading -- одним атомарным действием
-    int piece_idx = torrent_state.claim_next_missing_piece(bitfield, this);
-    if (piece_idx < 0) {
-        return false; // нечего качать у этого пира
-    }
-    current_piece = piece_idx;
-    const uint32_t total = torrent_state.pieces[piece_idx].total_size;
-    // TODO (следующий шаг): скользящее окно запросов вместо "весь кусок сразу"
-    for (uint32_t off = 0; off < total; off += wire::BLOCK_SIZE) {
-        enqueue(wire::request(piece_idx, off, std::min(wire::BLOCK_SIZE, total - off)));
-    }
-    return true;
 }
 
-// Просим следующий кусок. Если у пира для нас ничего нет -- снимаем интерес.
 void PeerConn::try_request() {
-    if (peer_choking || torrent_state.is_done())
+    if (current_piece >= 0)
         return;
-    if (request_next_piece()) {
-        downloaded_all_what_can = false;
-        if (!am_interested) {
-            am_interested = true;
-            send_interested();
-        }
-        return;
+
+    if (!peer_choking)
+        current_piece = torrent_state.claim_next_missing_piece(bitfield, this);
+
+    // Stay interested even if another connection owns the remaining piece.
+    const auto size = std::min(bitfield.size(), torrent_state.pieces.size());
+    bool wants = current_piece >= 0;
+    for (size_t i = 0; i < size && !wants; ++i)
+        wants = bitfield[i] && torrent_state.pieces[i].state != PieceStatus::State::Done;
+    downloaded_all_what_can = !wants;
+    if (am_interested != wants) {
+        am_interested = wants;
+        enqueue(wants ? wire::interested() : wire::not_interested());
     }
-    downloaded_all_what_can = true;
-    if (am_interested) {
-        am_interested = false;
-        enqueue(wire::not_interested());
-    }
+    if (current_piece >= 0)
+        fill_request_window();
 }
 
 // ───────────────────────────── скачивание ─────────────────────────────
 
 void PeerConn::handle_piece(const Message &msg) {
-    if (msg.index >= torrent_state.pieces.size()) {
+    if (current_piece < 0 || msg.index != static_cast<uint32_t>(current_piece))
         return;
-    }
-    bool piece_complete = false;
+
+    const auto request = find_request(msg.begin);
+    if (request == outstanding.end() || !request->sent || msg.data.size() != request->length)
+        return;
+
+    auto &piece = torrent_state.pieces[msg.index];
     std::vector<uint8_t> completed_buffer;
     {
-        std::lock_guard<std::mutex> lock(torrent_state.pieces[msg.index].mut);
-        auto &piece = torrent_state.pieces[msg.index];
-        // принимаем блоки только для куска, который качаем именно мы
-        if (piece.state != PieceStatus::State::Downloading || piece.owner != this) {
+        std::lock_guard<std::mutex> lock(piece.mut);
+        if (piece.state != PieceStatus::State::Downloading || piece.owner != this)
             return;
-        }
-        if (piece.buffer.empty()) {
+        if (piece.buffer.empty())
             piece.buffer.resize(piece.total_size);
-        }
-        if (msg.data.size() + msg.begin > piece.buffer.size()) {
-            return;
-        }
 
-        std::copy(msg.data.begin(), msg.data.end(), piece.buffer.data() + msg.begin);
-        piece.last_interacted = std::chrono::steady_clock::now();
-        piece.downloaded += msg.data.size();
-        if (piece.downloaded >= piece.total_size) {
-            piece_complete = true;
+        std::copy(msg.data.begin(), msg.data.end(), piece.buffer.begin() + msg.begin);
+        piece.downloaded += request->length;
+        downloaded_from_peer += request->length;
+        outstanding.erase(request);
+        if (piece.downloaded == piece.total_size) {
             completed_buffer = std::move(piece.buffer);
-            piece.buffer.clear();
-            // пока идёт sha1 и запись -- блоки для этого куска больше не принимаем
             piece.state = PieceStatus::State::Verifying;
         }
     }
-    if (!piece_complete) {
+
+    if (completed_buffer.empty()) {
+        fill_request_window();
         return;
     }
 
-    auto reset_piece = [&]() {
-        std::lock_guard<std::mutex> lock(torrent_state.pieces[msg.index].mut);
-        auto &piece = torrent_state.pieces[msg.index];
-        piece.state = PieceStatus::State::Missing;
-        piece.owner = nullptr;
-        piece.downloaded = 0;
-    };
+    // Disconnect on a bad hash so that a different peer can claim this piece.
+    // on_exit releases the piece on both hash and disk failures.
+    if (sha1(completed_buffer) != torrent_state.torrent.info.pieces[msg.index])
+        throw std::runtime_error("Wrong SHA1 for piece " + std::to_string(msg.index));
 
-    std::string hashsum = sha1(completed_buffer);
-    if (hashsum != torrent_state.torrent.info.pieces.at(msg.index)) {
-        spdlog::error("[{}] Wrong SHA1 for piece {}", peer.str(), msg.index);
-        reset_piece();
-        return;
-    }
-
-    const uint64_t global_offset =
-        static_cast<uint64_t>(msg.index) * torrent_state.torrent.info.piece_length;
-    // Результат записи нельзя игнорировать: при нехватке места / частичной записи
-    // кусок всё равно был бы помечен Done и в файле осталась бы дыра.
-    if (!torrent_state.write_range(global_offset, completed_buffer.data(),
-                                   completed_buffer.size())) {
-        spdlog::error("[{}] Disk write failed for piece {}", peer.str(), msg.index);
-        reset_piece();
-        throw std::runtime_error("disk write failed");
-    }
+    const auto offset = static_cast<uint64_t>(msg.index) * torrent_state.torrent.info.piece_length;
+    if (!torrent_state.write_range(offset, completed_buffer.data(), completed_buffer.size()))
+        throw std::runtime_error("Disk write failed for piece " + std::to_string(msg.index));
 
     {
-        std::lock_guard<std::mutex> lock(torrent_state.pieces[msg.index].mut);
-        torrent_state.pieces[msg.index].state = PieceStatus::State::Done;
+        std::lock_guard<std::mutex> lock(piece.mut);
+        piece.state = PieceStatus::State::Done;
+        piece.owner = nullptr;
     }
-    if (msg.index < downloaded.size()) {
-        downloaded[msg.index] = true;
-        if (downloaded == bitfield) {
-            downloaded_all_what_can = true;
-        }
-    }
+    release_current_piece();
     spdlog::info("[{}] Piece {} written to disk", peer.str(), msg.index);
-    // рой разошлёт Have остальным пирам
-    if (hooks.on_piece_done) {
+    if (hooks.on_piece_done)
         hooks.on_piece_done(*this, msg.index);
-    }
+
+    try_request();
 }
 
 // ───────────────────────────── отдача ─────────────────────────────
@@ -491,7 +483,7 @@ void PeerConn::handle_request(const Message &msg) {
     }
     Out o;
     o.data = wire::piece(msg.index, msg.begin, block.data(), block.size());
-    o.is_piece = true;
+    o.kind = Out::Kind::UploadBlock;
     o.index = msg.index;
     o.begin = msg.begin;
     o.length = msg.length;
@@ -539,24 +531,12 @@ awaitable<void> PeerConn::reader() {
             break;
 
         case MessageType::Have: {
-            // Пир мог не прислать bitfield (у него ничего не было) -- тогда
-            // Have надо учитывать так же.
             const size_t total = torrent_state.pieces.size();
-            if (bitfield.size() < total) {
-                bitfield.resize(total, false);
-                downloaded.resize(total, false);
-            }
-            if (msg.index < total && !bitfield[msg.index]) {
-                bitfield[msg.index] = true;
-                const bool we_need_it =
-                    torrent_state.pieces[msg.index].state == PieceStatus::State::Missing;
-                downloaded[msg.index] = !we_need_it;
-                if (we_need_it) {
-                    downloaded_all_what_can = false;
-                    if (!am_interested) {
-                        am_interested = true;
-                        send_interested();
-                    }
+            if (msg.index < total) {
+                if (bitfield.empty())
+                    bitfield.resize(total, false);
+                if (!bitfield[msg.index]) {
+                    bitfield[msg.index] = true;
                     try_request();
                 }
             }
@@ -565,65 +545,25 @@ awaitable<void> PeerConn::reader() {
 
         case MessageType::Bitfield: {
             const size_t total = torrent_state.pieces.size();
-            // Длина bitfield обязана быть ровно ceil(pieces/8).
             if (msg.data.size() != (total + 7) / 8) {
                 spdlog::warn("[{}] Bad bitfield length {} (expected {}), dropping peer",
                              peer.str(), msg.data.size(), (total + 7) / 8);
                 co_return;
             }
-            bitfield.clear();
-            downloaded.clear();
-            bitfield.reserve(total);
-            downloaded.reserve(total);
-            for (size_t i = 0; i < total; i++) {
-                const bool has = (msg.data[i / 8] >> (7 - i % 8)) & 1;
-                bitfield.push_back(has);
-                downloaded.push_back(has && torrent_state.pieces[i].state !=
-                                                PieceStatus::State::Missing);
-            }
-            if (bitfield == downloaded) {
-                downloaded_all_what_can = true;
-                break;
-            }
+            bitfield.resize(total);
+            for (size_t i = 0; i < total; ++i)
+                bitfield[i] = (msg.data[i / 8] >> (7 - i % 8)) & 1;
             spdlog::info("[{}] Got bitfield", peer.str());
-            downloaded_all_what_can = false;
-            // Заявляем интерес сразу, не дожидаясь unchoke: большинство клиентов
-            // вообще не снимают choke с тех, кто не interested.
-            if (!am_interested) {
-                am_interested = true;
-                send_interested();
-            }
             try_request();
             break;
         }
 
-        case MessageType::Piece: {
-            if (msg.index >= torrent_state.pieces.size()) {
-                break; // мусорный индекс от пира
-            }
-            downloaded_from_peer += msg.data.size();
-            torrent_state.received_bytes += msg.data.size();
-            handle_piece(msg);
-
-            if (current_piece == static_cast<int>(msg.index)) {
-                bool still_mine;
-                {
-                    std::lock_guard<std::mutex> lock(torrent_state.pieces[msg.index].mut);
-                    const auto &p = torrent_state.pieces[msg.index];
-                    still_mine =
-                        p.state == PieceStatus::State::Downloading && p.owner == this;
-                }
-                // Кусок собран (Done), не сошёлся sha1 (Missing) или у нас его
-                // отобрали по таймауту -- в любом случае он больше не наш.
-                if (!still_mine) {
-                    current_piece = -1;
-                }
-            }
-            if (current_piece < 0) {
-                try_request();
+        case MessageType::Piece:
+            if (msg.index < torrent_state.pieces.size()) {
+                torrent_state.received_bytes += msg.data.size();
+                handle_piece(msg);
             }
             break;
-        }
 
         case MessageType::Request:
             handle_request(msg);

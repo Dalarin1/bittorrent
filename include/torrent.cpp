@@ -48,7 +48,6 @@ TorrentState::TorrentState(const Torrent &t, fs::path dest_folder, StorageOption
         if (is_last && pieces[i].total_size == 0)
             pieces[i].total_size = t.info.piece_length;
         pieces[i].state = PieceStatus::State::Missing;
-        pieces[i].last_interacted = std::chrono::steady_clock::now();
     }
 
     auto destination = fs::absolute(dest_folder).lexically_normal();
@@ -116,7 +115,6 @@ int TorrentState::claim_next_missing_piece(const std::vector<bool> &peer_bitfiel
         pieces[i].owner = owner;
         pieces[i].buffer.clear();
         pieces[i].downloaded = 0;
-        pieces[i].last_interacted = std::chrono::steady_clock::now();
         return (int)i;
     }
     return -1;
@@ -127,7 +125,8 @@ void TorrentState::release_piece(size_t index, const void *owner) {
         return;
     std::lock_guard<std::mutex> lock(pieces[index].mut);
     auto &p = pieces[index];
-    if (p.state == PieceStatus::State::Downloading && p.owner == owner) {
+    if (p.owner == owner && (p.state == PieceStatus::State::Downloading ||
+                             p.state == PieceStatus::State::Verifying)) {
         p.state = PieceStatus::State::Missing;
         p.owner = nullptr;
         p.buffer.clear();
@@ -673,27 +672,6 @@ uint64_t TorrentState::downloaded() const {
         }
     }
     return downloaded;
-}
-
-// Раньше сбрасывались ВСЕ куски в Downloading раз в 30 секунд, включая те, что
-// прямо сейчас качаются -- из-за этого куски не могли дойти до конца.
-// Теперь сбрасываем только те, по которым давно не приходило ни одного блока.
-void TorrentState::clear_downloading_pieces() {
-    constexpr auto STALE_AFTER = std::chrono::seconds(60);
-    std::lock_guard<std::mutex> all(pieces_mutex);
-    const auto now = std::chrono::steady_clock::now();
-
-    for (auto &i : pieces) {
-        std::lock_guard<std::mutex> lock(i.mut);
-        if (i.state == PieceStatus::State::Downloading &&
-            now - i.last_interacted > STALE_AFTER) {
-            spdlog::debug("Releasing stale piece");
-            i.state = PieceStatus::State::Missing;
-            i.owner = nullptr;
-            i.buffer.clear();
-            i.downloaded = 0;
-        }
-    }
 }
 
 Peer Peer::from_endpoint(const asio::ip::tcp::endpoint &ep) {
