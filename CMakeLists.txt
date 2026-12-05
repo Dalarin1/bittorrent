@@ -4,40 +4,64 @@ project(bittorrent_client LANGUAGES CXX)
 find_package(OpenSSL REQUIRED COMPONENTS SSL Crypto)
 set(THREADS_PREFER_PTHREAD_FLAG TRUE)
 find_package(Threads REQUIRED)
+set(CMAKE_CXX_EXTENSIONS OFF)
 
-# The repository includes standalone Asio and header-only spdlog with fmt.
-add_library(vendored_headers INTERFACE)
-target_include_directories(vendored_headers INTERFACE
-    "${PROJECT_SOURCE_DIR}/include"
-)
-target_compile_definitions(vendored_headers INTERFACE ASIO_STANDALONE)
+option(BITTORRENT_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 
-add_executable(main
-    src/main.cpp
+add_library(client_core STATIC
     include/async.cpp
     include/bencode.cpp
     include/protocol.cpp
     include/sender.cpp
     include/torrent.cpp
 )
-set_target_properties(main PROPERTIES CXX_EXTENSIONS OFF)
-target_compile_features(main PRIVATE cxx_std_20)
-target_link_libraries(main PRIVATE
-    vendored_headers
-    OpenSSL::SSL
-    OpenSSL::Crypto
-    Threads::Threads
-)
+target_include_directories(client_core PUBLIC "${PROJECT_SOURCE_DIR}/include")
+target_compile_definitions(client_core PUBLIC ASIO_STANDALONE)
+target_compile_features(client_core PUBLIC cxx_std_20)
+target_link_libraries(client_core PUBLIC OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
 if(WIN32)
-    target_link_libraries(main PRIVATE ws2_32 mswsock)
+    target_link_libraries(client_core PUBLIC ws2_32 mswsock)
 endif()
+
+if(BITTORRENT_SANITIZERS)
+    if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" OR NOT CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang)$")
+        message(FATAL_ERROR "BITTORRENT_SANITIZERS requires GCC or Clang on Linux")
+    endif()
+    target_compile_options(client_core PUBLIC
+        -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer)
+    target_link_options(client_core PUBLIC -fsanitize=address,undefined)
+endif()
+
+add_executable(main src/main.cpp)
+target_link_libraries(main PRIVATE client_core)
 
 include(CTest)
 if(BUILD_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    foreach(target IN ITEMS storage_test test_state_files test_http race_test)
+        add_executable(${target} "tests/${target}.cpp")
+        target_link_libraries(${target} PRIVATE client_core)
+    endforeach()
+
     add_test(NAME bittorrent.integration
         COMMAND "${CMAKE_COMMAND}" -E env "SHITTER_BIN=$<TARGET_FILE:main>"
-            "${Python3_EXECUTABLE}" -u "${PROJECT_SOURCE_DIR}/shitter-fixes/tests/itest.py"
-    )
-    set_tests_properties(bittorrent.integration PROPERTIES RUN_SERIAL TRUE TIMEOUT 150)
+            "${Python3_EXECUTABLE}" -u "${PROJECT_SOURCE_DIR}/tests/itest.py")
+    set_tests_properties(bittorrent.integration PROPERTIES TIMEOUT 150)
+
+    add_test(NAME bittorrent.race COMMAND race_test)
+    set_tests_properties(bittorrent.race PROPERTIES TIMEOUT 5)
+
+    foreach(test IN ITEMS storage_test test_state_files)
+        add_test(NAME bittorrent.${test}
+            COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/run_fixture.py"
+                storage "$<TARGET_FILE:${test}>")
+        set_tests_properties(bittorrent.${test} PROPERTIES TIMEOUT 15)
+    endforeach()
+
+    foreach(mode IN ITEMS split chunked)
+        add_test(NAME bittorrent.http.${mode}
+            COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/run_fixture.py"
+                "${mode}" "$<TARGET_FILE:test_http>")
+        set_tests_properties(bittorrent.http.${mode} PROPERTIES TIMEOUT 15)
+    endforeach()
 endif()

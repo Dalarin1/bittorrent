@@ -38,12 +38,12 @@ struct App {
     bool seed = true; // продолжать раздачу после окончания загрузки
     int signal_count = 0;
 
-    App()
+    explicit App(tcp::endpoint endpoint = tcp::endpoint(tcp::v4(), 6888))
         : work_guard(asio::make_work_guard(ctx)), signals(ctx, SIGINT, SIGTERM),
-          listener(ctx, 6888,
+          listener(ctx, endpoint,
                    [this](const std::array<uint8_t, 20> &hash, tcp::socket &&sock,
                           Peer peer) { return dispatch_incoming(hash, std::move(sock), peer); }),
-          dht_client(ctx) {
+          dht_client(ctx, udp::endpoint(endpoint.address(), endpoint.port() ? 6881 : 0)) {
         spdlog::debug("App built");
 
         arm_signals();
@@ -64,6 +64,7 @@ struct App {
             std::lock_guard<std::mutex> lock(sessions_mutex);
             sessions.emplace_back(ctx, t, dest_folder);
             dl = &sessions.back().downloader;
+            dl->port = listener.bound_port;
         }
         spdlog::debug("Added new session for torrent {}", t.info_hash);
 

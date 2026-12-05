@@ -17,10 +17,11 @@ struct Listener {
     asio::io_context &ctx;
     tcp::acceptor acceptor;
     Dispatcher dispatch;
+    uint16_t bound_port = 0;
     bool listening = false;
     size_t pending = 0; // соединения, у которых handshake ещё не получен
 
-    Listener(asio::io_context &ioc, uint16_t port, Dispatcher d);
+    Listener(asio::io_context &ioc, tcp::endpoint endpoint, Dispatcher d);
     awaitable<void> run();
 
   private:

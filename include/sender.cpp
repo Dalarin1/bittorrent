@@ -8,10 +8,10 @@ static constexpr auto INCOMING_HANDSHAKE_TIMEOUT = 15s;
 // можно копить бесконечно.
 static constexpr size_t MAX_PENDING_HANDSHAKES = 100;
 
-Listener::Listener(asio::io_context &ioc, uint16_t port, Dispatcher d)
+Listener::Listener(asio::io_context &ioc, tcp::endpoint ep, Dispatcher d)
     : ctx(ioc), acceptor(ioc), dispatch(std::move(d)) {
+    bound_port = ep.port();
     try {
-        tcp::endpoint ep(tcp::v4(), port);
         acceptor.open(ep.protocol());
 #ifndef _WIN32
         // На Windows SO_REUSEADDR позволяет второму процессу занять тот же порт.
@@ -19,11 +19,12 @@ Listener::Listener(asio::io_context &ioc, uint16_t port, Dispatcher d)
 #endif
         acceptor.bind(ep);
         acceptor.listen();
+        bound_port = acceptor.local_endpoint().port();
         listening = true;
-        spdlog::info("Listening for incoming peers on port {}", port);
+        spdlog::info("Listening for incoming peers on port {}", bound_port);
     } catch (const std::exception &e) {
         // Порт занят -- не повод падать: качать и отдавать по исходящим можно и так.
-        spdlog::warn("Cannot listen on port {}: {} (incoming connections disabled)", port,
+        spdlog::warn("Cannot listen on port {}: {} (incoming connections disabled)", ep.port(),
                      e.what());
     }
 }

@@ -1,19 +1,28 @@
-# Патчи для Dalarin1/shitter
+# Локальные тесты
 
-База: коммит `dbafa67` ("[to fix] slopio, pre-fix").
+На Linux команда CTest запускает тесты TCP-пиров, HTTP-трекера, файловых диапазонов,
+сохранения состояния и отмены корутин. TCP и UDP используют порты, выделенные ОС.
+Тестовый клиент слушает на loopback, а файлы и торренты создаются во временных каталогах.
 
-## Тесты (`tests/`)
-- `itest.py` -- интеграционные: настоящий бинарник против поддельного трекера и пиров
-  (4 сценария, 37 проверок: раздача входящему, качаем+отдаём по исходящему и Have,
-  `--no-seed`, пир пропал с занятым куском). Запуск:
-  `SHITTER_BIN=./shitter python3 tests/itest.py [1|2|3|4]`.
-  Нужен Linux/WSL (используется SIGINT) и свободные порты 2710, 6888, 7000, 7001.
-- `storage_test.cpp`, `race_test.cpp` -- проверка read/write_range и race-хелперов.
-- `test_http.cpp`, `srv.py`, `make_test_torrents.py`, `test_state_files.cpp` -- прежние.
+```sh
+cmake -S . -B build
+cmake --build build --parallel 2
+ctest --test-dir build --output-on-failure
+```
 
-## Что проверено, что нет
-- Всё собрано и прогнано в песочнице (Linux, g++ 13) с вырезанной SSL-веткой
-  (нет заголовков OpenSSL). Интеграционные тесты проходят: 37 ok, 0 failed.
-- НЕ проверено: https-трекеры (SNI), сборка под Windows/MinGW, реальный рой.
-- Не сделано (следующие шаги): скользящее окно запросов, DHT, rarest-first, endgame,
-  лимит скорости отдачи, UPnP/NAT-PMP, UDP-трекеры, перепроверка файлов при resume.
+Для отдельного интеграционного сценария укажите его номер из диапазона 1–5.
+
+```sh
+SHITTER_BIN=./build/main python3 tests/itest.py 5
+```
+
+Тест 5 скачивает один кусок, останавливает клиент, повторно запускает его с тем же
+каталогом и проверяет, что клиент запрашивает только оставшиеся куски.
+
+Сборка с ASan и UBSan для проверок хранения, состояния и гонок корутин.
+
+```sh
+cmake -S . -B build/sanitizers -DBITTORRENT_SANITIZERS=ON
+cmake --build build/sanitizers --parallel 1 --target storage_test test_state_files race_test
+ctest --test-dir build/sanitizers --output-on-failure -R 'bittorrent\.(storage_test|test_state_files|race)$'
+```

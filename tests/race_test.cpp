@@ -1,9 +1,7 @@
 #include "race.hpp"
-#include <asio/experimental/channel.hpp>
 #include <iostream>
 using asio::awaitable;
 using namespace std::chrono_literals;
-static const char* res;
 
 awaitable<void> writerA(bool &exited) {   // redirect_error + cancellation_state, как в PeerConn::writer
     auto cs = co_await asio::this_coro::cancellation_state;
@@ -25,20 +23,54 @@ awaitable<int> slow_int() { asio::steady_timer t(co_await asio::this_coro::execu
 awaitable<int> fast_int() { asio::steady_timer t(co_await asio::this_coro::executor, 20ms); co_await t.async_wait(asio::use_awaitable); co_return 7; }
 awaitable<int> failing_int() { throw std::runtime_error("eof"); co_return 0; }
 
-awaitable<void> run() {
-    auto t0 = std::chrono::steady_clock::now();
-    auto el = [&]() { return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count(); };
-    { bool exited = false; try { co_await race::first_of(thrower(), writerA(exited)); std::cout << "1 no throw?!\n"; }
-      catch (const std::exception &e) { std::cout << "1 first_of: threw '" << e.what() << "' after " << el() << "ms, writer saw cancel: " << exited << "\n"; } }
-    t0 = std::chrono::steady_clock::now();
-    { try { co_await race::first_of(thrower(), waiter()); } catch (const std::exception &e) { std::cout << "2 first_of vs plain wait: threw after " << el() << "ms\n"; } }
-    t0 = std::chrono::steady_clock::now();
-    { auto r = co_await race::with_timeout(fast_int(), 2s);  std::cout << "3 with_timeout(fast): " << (r ? *r : -1) << " after " << el() << "ms\n"; }
-    t0 = std::chrono::steady_clock::now();
-    { auto r = co_await race::with_timeout(slow_int(), 200ms); std::cout << "4 with_timeout(slow): " << (r ? "value" : "nullopt(timeout)") << " after " << el() << "ms\n"; }
-    t0 = std::chrono::steady_clock::now();
-    { try { co_await race::with_timeout(failing_int(), 10s); } catch (const std::exception &e) { std::cout << "5 with_timeout(throws): rethrown '" << e.what() << "' after " << el() << "ms (not 10000)\n"; } }
-    t0 = std::chrono::steady_clock::now();
-    { bool ok = co_await race::with_timeout(waiter(), 100ms); std::cout << "6 with_timeout<void>(slow): completed=" << ok << " after " << el() << "ms\n"; }
+void check(bool condition, const char *description) {
+    if (!condition)
+        throw std::runtime_error(description);
 }
-int main() { asio::io_context ctx; asio::co_spawn(ctx, run(), asio::detached); ctx.run(); }
+
+awaitable<void> run() {
+    bool cancelled = false;
+    bool threw = false;
+    try {
+        co_await race::first_of(thrower(), writerA(cancelled));
+    } catch (const std::runtime_error &error) {
+        threw = std::string_view(error.what()) == "reader failed";
+    }
+    check(threw && cancelled, "first_of must propagate the error and cancel the writer");
+
+    threw = false;
+    try {
+        co_await race::first_of(thrower(), waiter());
+    } catch (const std::runtime_error &error) {
+        threw = std::string_view(error.what()) == "reader failed";
+    }
+    check(threw, "first_of must cancel a plain timer on error");
+
+    const auto value = co_await race::with_timeout(fast_int(), 2s);
+    check(value == 7, "fast operation must return its value");
+    const auto timeout = co_await race::with_timeout(slow_int(), 200ms);
+    check(!timeout, "slow value operation must time out");
+
+    threw = false;
+    try {
+        co_await race::with_timeout(failing_int(), 10s);
+    } catch (const std::runtime_error &error) {
+        threw = std::string_view(error.what()) == "eof";
+    }
+    check(threw, "with_timeout must propagate the operation error");
+
+    const auto completed = co_await race::with_timeout(waiter(), 100ms);
+    check(!completed, "slow void operation must time out");
+}
+
+int main() {
+    asio::io_context ctx;
+    auto result = asio::co_spawn(ctx, run(), asio::use_future);
+    ctx.run();
+    try {
+        result.get();
+    } catch (const std::exception &error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+}

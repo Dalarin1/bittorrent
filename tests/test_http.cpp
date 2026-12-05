@@ -1,23 +1,24 @@
-// Проверка AsyncHttpConn против локального сервера (tests/srv.py).
-// Запуск:  python3 srv.py 2710 split &   ./test_http "http://localhost:2710/ann?uk=PASSKEY"
-//          python3 srv.py 2710 chunked & ./test_http "http://localhost:2710/ann?uk=PASSKEY"
-// Сборка: g++ -std=c++20 -I include -DASIO_STANDALONE test_http.cpp include/protocol.cpp -pthread
-//         (в песочнице у меня asio/ssl.hpp был заглушен, у вас собирается как обычно)
 #include "protocol.hpp"
-#include <asio/co_spawn.hpp>
-#include <asio/detached.hpp>
-int main(int, char** argv) {
+
+awaitable<void> check_response(AsyncHttpConn &conn, std::string path) {
+    const auto reply = co_await conn.async_get(path + "&info_hash=abc");
+    const std::string expected = "d8:intervali1800e5:peers6:\x01\x02\x03\x04\x1a\xe1" "e";
+    if (!reply.success || reply.status_code != 200 || reply.data != expected)
+        throw std::runtime_error("unexpected HTTP status or body");
+}
+
+int main(int argc, char **argv) {
+    if (argc != 2)
+        return 2;
     asio::io_context ctx;
-    std::string url = argv[1];
-    URL u = parse_url(url);
-    std::cout << "parse: proto=" << u.protocol << " host=" << u.host << " port=" << u.port
-              << " path=" << u.path << " | get_url_path=" << get_url_path(url) << "\n";
-    AsyncHttpConn conn(ctx, u);
-    asio::co_spawn(ctx, [&]() -> awaitable<void> {
-        auto path = u.path + (u.path.find('?') == std::string::npos ? "?" : "&") + "info_hash=abc";
-        auto r = co_await conn.async_get(path);
-        std::cout << "success=" << r.success << " status=" << r.status_code
-                  << " body_size=" << r.data.size() << "\n";
-    }, asio::detached);
+    const auto url = parse_url(argv[1]);
+    AsyncHttpConn conn(ctx, url);
+    auto result = asio::co_spawn(ctx, check_response(conn, url.path), asio::use_future);
     ctx.run();
+    try {
+        result.get();
+    } catch (const std::exception &error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
 }

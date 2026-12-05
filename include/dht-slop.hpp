@@ -232,9 +232,9 @@ class DHTClient {
     udp::endpoint remote_endpoint;
     
 public:
-    DHTClient(asio::io_context& _ioc, uint16_t port = 6881)
+    DHTClient(asio::io_context& _ioc, udp::endpoint endpoint = udp::endpoint(udp::v4(), 6881))
         : ioc(_ioc), 
-          socket(_ioc, udp::endpoint(udp::v4(), port)),
+          socket(_ioc, endpoint),
           my_id(NodeID::random()),
           routing_table(my_id),
           rng(std::random_device{}()) {

@@ -3,7 +3,7 @@
 #define CHECK(c) do { if(!(c)) { std::cout << "FAIL: " #c "\n"; fails++; } else std::cout << "ok:   " #c "\n"; } while(0)
 int main() {
     int fails = 0;
-    fs::remove_all("dest"); fs::create_directories("dest");
+    fs::create_directory("dest");
     {
         Torrent t("good.torrent");
         TorrentState ts(t, "dest");
@@ -31,7 +31,7 @@ int main() {
         CHECK(!ts.try_load(fs::path("x.state")));
         CHECK(ts.pieces[0].state == PieceStatus::State::Done);   // при неудаче состояние не испорчено
         // состояние от другого торрента (другое число кусков)
-        { std::ofstream f("y.state", std::ios::binary); bool b=true; size_t n=999; f.write((char*)&b,1); f.write((char*)&n,8); }
+        { std::ofstream f("y.state", std::ios::binary); bool b=true; size_t n=999; f.write(reinterpret_cast<const char *>(&b), sizeof b); f.write(reinterpret_cast<const char *>(&n), sizeof n); }
         CHECK(!ts.try_load(fs::path("y.state")));
     }
     try { Torrent t("evil.torrent"); TorrentState ts(t, "dest"); std::cout << "FAIL: evil torrent accepted\n"; fails++; }

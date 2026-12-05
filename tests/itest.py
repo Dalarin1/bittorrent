@@ -3,7 +3,7 @@
 import socket, struct, threading, hashlib, os, random, subprocess, time, signal, sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
-import http.server, urllib.parse
+import http.server, re, urllib.parse
 
 BIN = Path(os.environ.get('SHITTER_BIN', 'build/main')).resolve()
 PL = 16384
@@ -23,7 +23,6 @@ INFO = {'name': 't', 'piece length': PL,
         'pieces': b''.join(hashlib.sha1(piece(i)).digest() for i in range(NP)),
         'files': [{'length': l, 'path': [n]} for n, l in FILES]}
 INFO_HASH = hashlib.sha1(benc(INFO)).digest()
-TORRENT = benc({'announce': 'http://127.0.0.1:2710/announce', 'info': INFO})
 
 ok_count = fail_count = 0
 def check(cond, what):
@@ -46,9 +45,12 @@ class Tracker:
                 body = b'd8:intervali1800e5:peers%d:' % len(compact) + compact + b'e'
                 self.send_response(200); self.send_header('Content-Length', str(len(body))); self.end_headers()
                 self.wfile.write(body)
-        self.srv = http.server.ThreadingHTTPServer(('127.0.0.1', 2710), H)
+        self.srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), H)
         self.srv.allow_reuse_address = True
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+    @property
+    def port(self): return self.srv.server_port
+
     def stop(self): self.srv.shutdown(); self.srv.server_close()
     def events(self): return [e.get('event', '') for e in self.log]
 
@@ -76,9 +78,10 @@ def bits(have):
 def req(i, b, l): return msg(6, struct.pack('>III', i, b, l))
 
 # ---------------- окружение ----------------
-def setup(workdir, have):
+def setup(workdir, have, tracker):
     os.makedirs(workdir + '/dest')
-    open(workdir + '/good.torrent', 'wb').write(TORRENT)
+    torrent = benc({'announce': f'http://127.0.0.1:{tracker.port}/announce', 'info': INFO})
+    Path(workdir, 'good.torrent').write_bytes(torrent)
     buf = bytearray(40000)
     for i in have: buf[i*PL:(i+1)*PL] = piece(i)
     off = 0
@@ -93,10 +96,10 @@ def setup(workdir, have):
         open(f'{workdir}/{INFO_HASH.hex()}.state', 'wb').write(st)
 
 def start(workdir, extra=()):
-    log = open(workdir + '/out.log', 'wb')
-    p = subprocess.Popen([BIN, '-t', 'good.torrent', '-f', 'dest', *extra], cwd=workdir,
-                         stdout=log, stderr=subprocess.STDOUT)
-    return p
+    with open(workdir + '/out.log', 'wb') as log:
+        return subprocess.Popen([BIN, '--listen', '127.0.0.1:0', '-t', 'good.torrent',
+                                 '-f', 'dest', *extra], cwd=workdir,
+                                stdout=log, stderr=subprocess.STDOUT)
 def read_log(workdir): return open(workdir + '/out.log', 'rb').read().decode('utf8', 'replace')
 def wait_log(workdir, text, t=8):
     end = time.time() + t
@@ -107,7 +110,23 @@ def wait_log(workdir, text, t=8):
 def stop(p, t=10):
     if p.poll() is None: p.send_signal(signal.SIGINT)
     try: return p.wait(t)
-    except subprocess.TimeoutExpired: p.kill(); return None
+    except subprocess.TimeoutExpired:
+        p.kill()
+        p.wait()
+        return None
+def listener_port(workdir):
+    if wait_log(workdir, 'Listening for incoming peers on port '):
+        match = re.search(r'Listening for incoming peers on port (\d+)', read_log(workdir))
+        if match:
+            return int(match[1])
+    raise RuntimeError(read_log(workdir))
+
+def peer_listener():
+    server = socket.socket()
+    server.bind(('127.0.0.1', 0))
+    server.listen(1)
+    return server
+
 def files_match(workdir):
     got = b''.join(open(f'{workdir}/dest/{n}', 'rb').read() for n, _ in FILES)
     return got == DATA
@@ -115,12 +134,15 @@ def files_match(workdir):
 # ====================== сценарий 1: входящее, раздача ======================
 def scenario_seed_incoming(wd):
     print('SCENARIO 1: раздача входящему пиру')
-    setup(wd, {0, 1, 2})
-    tr = Tracker(); p = start(wd)
+    tr = Tracker()
+    setup(wd, {0, 1, 2}, tr)
+    p = start(wd)
     try:
-        check(wait_log(wd, 'Listening for incoming'), 'listener запущен')
-        time.sleep(1.0)
-        s = socket.create_connection(('127.0.0.1', 6888), timeout=5)
+        port = listener_port(wd)
+        check(port > 0, 'listener запущен')
+        if not wait_log(wd, 'Torrent already complete'):
+            raise RuntimeError(read_log(wd))
+        s = socket.create_connection(('127.0.0.1', port), timeout=5)
         handshake(s)
         hs = recv_exact(s, 68)
         check(hs[0] == 19 and hs[28:48] == INFO_HASH, 'ответный handshake с нашим info_hash')
@@ -164,10 +186,9 @@ def scenario_seed_incoming(wd):
 # ====================== сценарий 2: исходящее, скачивание+отдача, Have ======================
 def scenario_outgoing_bidir(wd):
     print('SCENARIO 2: исходящее соединение (качаем и отдаём), рассылка Have')
-    setup(wd, {2})
-    srv = socket.socket(); srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    srv.bind(('127.0.0.1', 7000)); srv.listen(1)
-    tr = Tracker(peers=[('127.0.0.1', 7000)])
+    srv = peer_listener()
+    tr = Tracker(peers=[srv.getsockname()])
+    setup(wd, {2}, tr)
     res = {}
     p2_ready = threading.Event()
 
@@ -202,10 +223,7 @@ def scenario_outgoing_bidir(wd):
 
     def peer2():  # входящий, ничего не имеет: должен получить Have 0 и Have 1
         try:
-            time.sleep(0.5)
-            for _ in range(60):
-                try: s = socket.create_connection(('127.0.0.1', 6888), timeout=2); break
-                except OSError: time.sleep(0.2)
+            s = socket.create_connection(('127.0.0.1', listener_port(wd)), timeout=5)
             handshake(s); recv_exact(s, 68)
             m = read_msg(s); res['p2_first'] = m
             p2_ready.set()
@@ -247,10 +265,9 @@ def scenario_outgoing_bidir(wd):
 # ====================== сценарий 3: --no-seed ======================
 def scenario_no_seed(wd):
     print('SCENARIO 3: --no-seed завершает программу после скачивания')
-    setup(wd, set())
-    srv = socket.socket(); srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    srv.bind(('127.0.0.1', 7000)); srv.listen(1)
-    tr = Tracker(peers=[('127.0.0.1', 7000)])
+    srv = peer_listener()
+    tr = Tracker(peers=[srv.getsockname()])
+    setup(wd, set(), tr)
     def seed():
         try:
             srv.settimeout(15); c, _ = srv.accept()
@@ -274,6 +291,7 @@ def scenario_no_seed(wd):
         check(rc == 0, f'процесс сам завершился после скачивания (код {rc})')
         check(files_match(wd), 'файлы совпадают с оригиналом')
         check('completed' in tr.events(), f'completed отправлен {tr.events()}')
+        check(tr.log[0].get('port') == str(listener_port(wd)), 'трекер получил фактический порт')
     finally:
         stop(p, 3); tr.stop(); srv.close(); t.join(3)
 
@@ -281,22 +299,31 @@ def scenario_no_seed(wd):
 # ====================== сценарий 4: пир пропал, держа кусок ======================
 def scenario_dead_peer(wd):
     print('SCENARIO 4: пир оборвал соединение с занятым куском -- другой пир его подхватывает')
-    setup(wd, set())
-    sa = socket.socket(); sa.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); sa.bind(('127.0.0.1', 7000)); sa.listen(1)
-    sb = socket.socket(); sb.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); sb.bind(('127.0.0.1', 7001)); sb.listen(1)
-    tr = Tracker(peers=[('127.0.0.1', 7000), ('127.0.0.1', 7001)])
+    sa = peer_listener()
+    sb = peer_listener()
+    tr = Tracker(peers=[sa.getsockname(), sb.getsockname()])
+    setup(wd, set(), tr)
     res = {}
+    first_request = threading.Event()
     def peer_a():   # разблокирует нас сразу, получает первый запрос и рвёт соединение
         try:
             sa.settimeout(15); c, _ = sa.accept(); recv_exact(c, 68); handshake(c)
             c.sendall(msg(5, bits({0, 1, 2}))); c.sendall(msg(1))
             while True:
                 m = read_msg(c, 5)
-                if m[0] == 6: res['a_got_request'] = time.time(); time.sleep(2.0); c.close(); res['a_closed'] = time.time(); return
+                if m[0] == 6:
+                    res['a_got_request'] = time.time()
+                    first_request.set()
+                    time.sleep(2.0)
+                    res['a_closed'] = time.time()
+                    c.close()
+                    return
         except Exception as e: res['a_err'] = repr(e)
     def peer_b():   # unchoke чуть позже и честно раздаёт
         try:
             sb.settimeout(15); c, _ = sb.accept(); recv_exact(c, 68); handshake(c)
+            if not first_request.wait(10):
+                raise TimeoutError("peer A did not receive a request")
             c.sendall(msg(5, bits({0, 1, 2}))); c.sendall(msg(1))
             served = set(); end = time.time() + 30
             while time.time() < end and len(served) < 3:
@@ -325,11 +352,67 @@ def scenario_dead_peer(wd):
     finally:
         stop(p, 3); tr.stop(); sa.close(); sb.close(); ta.join(2); tb.join(2)
 
+def scenario_resume(wd):
+    print('SCENARIO 5: остановка и докачка из сохранённого состояния')
+    with peer_listener() as first, peer_listener() as second:
+        tr = Tracker(peers=[first.getsockname()])
+        setup(wd, set(), tr)
+        saved = Path(wd, INFO_HASH.hex() + '.state')
+
+        def serve(server, offered, requests):
+            server.settimeout(8)
+            client, _ = server.accept()
+            with client:
+                recv_exact(client, 68)
+                handshake(client)
+                client.sendall(msg(5, bits(offered)) + msg(1))
+                while True:
+                    kind, body = read_msg(client)
+                    if kind != 6:
+                        continue
+                    index, offset, length = struct.unpack('>III', body)
+                    requests.add(index)
+                    client.sendall(msg(7, struct.pack('>II', index, offset)
+                                       + piece(index)[offset:offset + length]))
+                    if requests >= offered:
+                        return
+
+        process = start(wd)
+        try:
+            requested = set()
+            serve(first, {0}, requested)
+            check(wait_log(wd, 'Piece 0 written to disk'), 'первый кусок записан до остановки')
+            check(stop(process) == 0 and saved.is_file(), 'Ctrl+C сохраняет состояние')
+            tr.peers = [second.getsockname()]
+            process = start(wd, ['--no-seed'])
+            requested = set()
+            # Advertise every piece but only wait for the missing two requests.
+            second.settimeout(8)
+            client, _ = second.accept()
+            with client:
+                recv_exact(client, 68)
+                handshake(client)
+                check(read_msg(client) == (5, bits({0})), 'bitfield восстановлен после старта')
+                client.sendall(msg(5, bits({0, 1, 2})) + msg(1))
+                while not {1, 2} <= requested:
+                    kind, body = read_msg(client)
+                    if kind == 6:
+                        index, offset, length = struct.unpack('>III', body)
+                        requested.add(index)
+                        client.sendall(msg(7, struct.pack('>II', index, offset)
+                                           + piece(index)[offset:offset + length]))
+            check(process.wait(15) == 0, 'докачка завершилась')
+            check(requested == {1, 2}, 'уже сохранённый кусок не скачан повторно')
+            check(files_match(wd), 'после докачки файлы совпадают с оригиналом')
+        finally:
+            stop(process, 3)
+            tr.stop()
+
 if __name__ == '__main__':
-    which = sys.argv[1:] or ['1', '2', '3', '4']
+    which = sys.argv[1:] or ['1', '2', '3', '4', '5']
     with TemporaryDirectory(prefix='bittorrent-itest-') as tmp:
         for w in which:
-            {'1': scenario_seed_incoming, '2': scenario_outgoing_bidir, '3': scenario_no_seed, '4': scenario_dead_peer}[w](os.path.join(tmp, 'w' + w))
+            {'1': scenario_seed_incoming, '2': scenario_outgoing_bidir, '3': scenario_no_seed, '4': scenario_dead_peer, '5': scenario_resume}[w](os.path.join(tmp, 'w' + w))
             time.sleep(1.0)
     print(f'\nRESULT: {ok_count} ok, {fail_count} failed')
     sys.exit(1 if fail_count else 0)

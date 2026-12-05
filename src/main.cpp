@@ -1,3 +1,4 @@
+#include <charconv>
 #include "torrent.hpp"
 #include "spdlog/spdlog.h"
 #include "spdlog/sinks/basic_file_sink.h"
@@ -10,7 +11,8 @@ int main(int argc, char **argv) {
     // auto file_logger = spdlog::basic_logger_mt("basic_logger", "logs/basic.txt");
     // spdlog::set_default_logger(file_logger);
 
-    App app;
+    tcp::endpoint listen(tcp::v4(), 6888);
+    bool seed = true;
     
 
     fs::path torrent = fs::current_path() / "test" /
@@ -23,7 +25,29 @@ int main(int argc, char **argv) {
             spdlog::set_level(spdlog::level::debug);
         }
         if (arg == "--no-seed") { // выйти сразу после скачивания
-            app.seed = false;
+            seed = false;
+        }
+        if (arg == "--listen") {
+            if (++i >= argc) {
+                spdlog::error("--listen expects an IPv4 address and port (ADDRESS:PORT)");
+                return 2;
+            }
+            const std::string endpoint = argv[i];
+            const auto colon = endpoint.find(':');
+            asio::error_code ec;
+            const auto address = asio::ip::make_address_v4(endpoint.substr(0, colon), ec);
+            uint16_t port = 0;
+            if (colon == std::string::npos || ec) {
+                spdlog::error("Invalid IPv4 listen address: {}", endpoint);
+                return 2;
+            }
+            const auto end = endpoint.data() + endpoint.size();
+            const auto result = std::from_chars(endpoint.data() + colon + 1, end, port);
+            if (result.ec != std::errc{} || result.ptr != end) {
+                spdlog::error("Invalid listen port: {}", endpoint);
+                return 2;
+            }
+            listen = tcp::endpoint(address, port);
         }
         if (arg == "-t" || arg == "--torrent") {
             if (i + 1 >= argc) {
@@ -39,5 +63,7 @@ int main(int argc, char **argv) {
         }
     }
 
+    App app(listen);
+    app.seed = seed;
     app.add_torrent(torrent, dest_folder);
 }
