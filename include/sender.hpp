@@ -1,6 +1,7 @@
 #ifndef INCLUDE_SENDER_HPP_
 #define INCLUDE_SENDER_HPP_
 #include <functional>
+#include <list>
 #include "async.hpp"
 
 /// Принимает входящие соединения. Читает handshake пира, по info_hash находит
@@ -19,13 +20,14 @@ struct Listener {
     Dispatcher dispatch;
     uint16_t bound_port = 0;
     bool listening = false;
-    size_t pending = 0; // соединения, у которых handshake ещё не получен
+    std::list<tcp::socket> pending; // соединения, у которых handshake ещё не получен
 
     Listener(asio::io_context &ioc, tcp::endpoint endpoint, Dispatcher d);
     awaitable<void> run();
+    void stop();
 
   private:
-    awaitable<void> handle(tcp::socket sock);
+    awaitable<void> handle(tcp::socket &sock);
 };
 
 #endif // INCLUDE_SENDER_HPP_

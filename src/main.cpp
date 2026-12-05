@@ -81,13 +81,11 @@ int main(int argc, char **argv) {
         return 2;
     }
 
-    App app(listen);
-    app.seed = seed;
     try {
-        app.add_torrent(*metadata, dest_folder, storage);
+        App app(*metadata, dest_folder, storage, listen, seed);
+        return app.run();
     } catch (const std::exception &error) {
         spdlog::error("{}", error.what());
-        app.stop_all();
         return 2;
     }
 }

@@ -409,6 +409,12 @@ def scenario_resume(wd):
             check(process.wait(15) == 0, 'докачка завершилась')
             check(requested == {1, 2}, 'уже сохранённый кусок не скачан повторно')
             check(files_match(wd), 'после докачки файлы совпадают с оригиналом')
+            resumed = [entry for entry in tr.log if entry.get('event') == 'started'][-1]
+            completed = next(entry for entry in tr.log if entry.get('event') == 'completed')
+            check(int(resumed['downloaded']) == 0 and int(resumed['left']) == len(DATA) - PL,
+                  'resume separates verified data from session traffic')
+            check(int(completed['downloaded']) == len(DATA) - PL and int(completed['left']) == 0,
+                  'completed reports only the bytes received in this session')
         finally:
             stop(process, 3)
             tr.stop()

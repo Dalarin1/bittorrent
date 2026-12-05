@@ -51,7 +51,8 @@ struct AsyncHttpConn {
         port = url.port.empty() ? default_port : url.port;
         host_header = port == default_port ? host : host + ":" + port;
     }
-    awaitable<response> async_get(std::string path);
+    awaitable<response> async_get(
+        std::string path, std::chrono::seconds timeout = std::chrono::seconds(20));
 
   private:
     awaitable<response> async_get_impl(std::string path);

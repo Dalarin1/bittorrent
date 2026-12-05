@@ -674,6 +674,15 @@ uint64_t TorrentState::downloaded() const {
     return downloaded;
 }
 
+uint64_t TorrentState::verified_bytes() const {
+    uint64_t verified = 0;
+    for (const auto &piece : pieces) {
+        if (piece.state == PieceStatus::State::Done)
+            verified += piece.total_size;
+    }
+    return verified;
+}
+
 Peer Peer::from_endpoint(const asio::ip::tcp::endpoint &ep) {
     Peer p;
     auto addr = ep.address().to_v4().to_bytes(); // std::array<uint8_t,4>

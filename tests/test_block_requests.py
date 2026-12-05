@@ -34,7 +34,7 @@ class Download:
         self.info_hash = hashlib.sha1(benc(self.info)).digest()
 
     def launch(self, resources, *peers):
-        tracker = Tracker(peers=[server.getsockname() for server in peers])
+        tracker = self.tracker = Tracker(peers=[server.getsockname() for server in peers])
         resources.callback(tracker.stop)
         torrent = benc({"announce": f"http://127.0.0.1:{tracker.port}/announce", "info": self.info})
         Path(self.directory, "good.torrent").write_bytes(torrent)
@@ -59,9 +59,11 @@ class Download:
         data = self.payload[begin:begin + length] if replace is None else replace
         return msg(7, struct.pack(">II", index, begin) + data)
 
-    def verify(self):
+    def verify(self, received):
         result = self.process.wait(10)
         assert result == 0, read_log(self.directory)
+        completed = next(entry for entry in self.tracker.log if entry.get("event") == "completed")
+        assert int(completed["left"]) == 0 and int(completed["downloaded"]) == received, completed
         assert Path(self.directory, "dest", self.info["name"]).read_bytes() == self.payload
 
 
@@ -114,7 +116,7 @@ def window_test():
         for item in reversed(expected[WINDOW:]):
             client.sendall(download.piece(item))
 
-        download.verify()
+        download.verify(len(download.payload) + expected[-1][2] + 3 * BLOCK - 1)
         assert "Wrong SHA1" not in read_log(download.directory)
 
 
@@ -156,7 +158,8 @@ def failover_test(mode):
         assert [request(second) for _ in expected] == expected
         for item in reversed(expected):
             second.sendall(download.piece(item))
-        download.verify()
+        extra = {"bad_hash": len(download.payload), "choke": 2 * BLOCK}.get(mode, BLOCK)
+        download.verify(len(download.payload) + extra)
 
 
 if __name__ == "__main__":

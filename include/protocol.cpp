@@ -245,8 +245,9 @@ awaitable<AsyncHttpConn::response> do_request(Stream &stream, const std::string 
 
 } // namespace
 
-awaitable<AsyncHttpConn::response> AsyncHttpConn::async_get(std::string path) {
-    auto result = co_await race::with_timeout(async_get_impl(std::move(path)), std::chrono::seconds(20));
+awaitable<AsyncHttpConn::response> AsyncHttpConn::async_get(
+    std::string path, std::chrono::seconds timeout) {
+    auto result = co_await race::with_timeout(async_get_impl(std::move(path)), timeout);
     if (!result) {
         spdlog::warn("Tracker request timed out");
         co_return response{false, 0, {}};

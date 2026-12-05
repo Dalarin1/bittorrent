@@ -242,6 +242,11 @@ public:
         start_receive();
     }
     
+    void stop() {
+        asio::error_code error;
+        socket.close(error);
+    }
+
     // Bootstrap с известными узлами
     awaitable<void> bootstrap(const std::vector<std::string>& bootstrap_nodes) {
         for (const auto& node_str : bootstrap_nodes) {

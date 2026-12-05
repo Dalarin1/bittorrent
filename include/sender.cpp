@@ -33,13 +33,20 @@ awaitable<void> Listener::run() {
     if (!listening) {
         co_return;
     }
-    for (;;) {
+    while (listening) {
         bool failed = false;
         try {
             tcp::socket sock = co_await acceptor.async_accept(asio::use_awaitable);
-            asio::co_spawn(ctx, handle(std::move(sock)), asio::detached);
+            if (!listening || pending.size() >= MAX_PENDING_HANDSHAKES)
+                continue;
+            const auto entry = pending.emplace(pending.end(), std::move(sock));
+            asio::co_spawn(ctx, handle(*entry), [this, entry](std::exception_ptr error) {
+                pending.erase(entry);
+                if (error)
+                    spdlog::warn("Incoming handshake failed");
+            });
         } catch (const asio::system_error &e) {
-            if (e.code() == asio::error::operation_aborted) {
+            if (!listening || e.code() == asio::error::operation_aborted) {
                 co_return; // acceptor закрыт
             }
             spdlog::warn("accept failed: {}", e.what());
@@ -53,25 +60,24 @@ awaitable<void> Listener::run() {
     }
 }
 
-awaitable<void> Listener::handle(tcp::socket sock) {
-    if (pending >= MAX_PENDING_HANDSHAKES) {
-        co_return; // сокет закроется деструктором
-    }
-    ++pending;
-    struct Guard {
-        size_t &n;
-        ~Guard() { --n; }
-    } guard{pending};
+void Listener::stop() {
+    listening = false;
+    asio::error_code error;
+    acceptor.close(error);
+    for (auto &socket : pending)
+        socket.close(error);
+}
 
+awaitable<void> Listener::handle(tcp::socket &sock) {
     try {
         Peer peer = Peer::from_endpoint(sock.remote_endpoint());
         sock.set_option(asio::ip::tcp::no_delay(true));
 
         std::array<uint8_t, 68> hs;
         const bool got = co_await race::with_timeout(
-            [&]() -> awaitable<void> {
-                co_await asio::async_read(sock, asio::buffer(hs), asio::use_awaitable);
-            }(),
+            [](tcp::socket &socket, std::array<uint8_t, 68> &buffer) -> awaitable<void> {
+                co_await asio::async_read(socket, asio::buffer(buffer), asio::use_awaitable);
+            }(sock, hs),
             INCOMING_HANDSHAKE_TIMEOUT);
         if (!got) {
             spdlog::debug("[{}] incoming: handshake timeout", peer.str());

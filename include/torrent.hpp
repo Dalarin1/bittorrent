@@ -177,6 +177,7 @@ struct TorrentState {
     std::atomic<uint64_t> uploaded_bytes{0}; // отдано пирам (payload)
     std::atomic<uint64_t> received_bytes{0}; // получено от пиров (payload, включая брак)
     uint64_t downloaded() const;
+    uint64_t verified_bytes() const;
 
   private:
     fs::path state_path;

@@ -559,10 +559,8 @@ awaitable<void> PeerConn::reader() {
         }
 
         case MessageType::Piece:
-            if (msg.index < torrent_state.pieces.size()) {
-                torrent_state.received_bytes += msg.data.size();
-                handle_piece(msg);
-            }
+            torrent_state.received_bytes += msg.data.size();
+            handle_piece(msg);
             break;
 
         case MessageType::Request:
