@@ -1,6 +1,7 @@
 #include "dht_client.hpp"
 #include "protocol.hpp"
 #include "race.hpp"
+#include "spdlog/spdlog.h"
 
 using namespace std::chrono_literals;
 
@@ -98,6 +99,7 @@ asio::awaitable<void> DhtClient::run(std::string hash, uint16_t port,
                 }
             }
         }
+        spdlog::debug("DHT lookup started with {} candidate nodes", candidates.size());
         std::set<Udp::endpoint> queried;
         std::vector<std::pair<Node, std::string>> tokens;
         std::vector<Node> verified;
@@ -151,11 +153,15 @@ asio::awaitable<void> DhtClient::run(std::string hash, uint16_t port,
                         if (!entries.empty() && peers.size() < 64)
                             peers.push_back(entries.front());
                     }
-                    if (!peers.empty())
+                    if (!peers.empty()) {
+                        spdlog::debug("DHT get_peers returned {} peer candidates", peers.size());
                         publish(std::move(peers));
+                    }
                 }
             }
         }
+        if (socket.is_open())
+            spdlog::debug("DHT lookup finished: {} nodes replied", verified.size());
         routing = std::move(verified);
         std::sort(tokens.begin(), tokens.end(), [&](const auto &a, const auto &b) {
             return closer(a.first.id, b.first.id, hash);

@@ -57,6 +57,7 @@ struct Downloader {
     unsigned tracker_failures = 0;
     bool started = false;
 
+    bool no_loopback = false;
     bool seed_after_complete = true;  // продолжать раздавать после скачивания
     bool stop_requested = false;      // просили остановиться (Ctrl+C)
     bool completion_scheduled = false;
@@ -403,6 +404,10 @@ struct Downloader {
             const auto address = peer.endpoint().address();
             if (peer.port == 0 || address.is_unspecified() || address.is_multicast())
                 continue;
+            if (no_loopback && address.is_loopback()) {
+                spdlog::debug("Skipping loopback peer {}", peer.str());
+                continue;
+            }
             if (auto existing = peer_list.find(peer); existing != peer_list.end()) {
                 existing->second.seen = now;
                 continue;

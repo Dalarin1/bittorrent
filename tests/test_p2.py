@@ -10,7 +10,7 @@ import tempfile
 import threading
 
 from itest import Tracker, benc, bits, handshake, listener_port, msg, peer_listener, read_log
-from itest import read_msg, recv_exact, setup, start, stop
+from itest import read_msg, recv_exact, setup, start, stop, wait_log
 from test_block_requests import BLOCK, Download, request
 
 
@@ -100,6 +100,46 @@ def dht():
         else:
             raise AssertionError("private torrent queried DHT")
         assert stop(download.process, 5) == 0 and tracker.events() == ["started", "stopped"]
+
+
+def no_loopback():
+    with ExitStack() as stack:
+        dht_node = udp_socket(stack)
+        tracker_peer = stack.enter_context(peer_listener())
+        dht_peer = stack.enter_context(peer_listener())
+        tracker_port = tracker_peer.getsockname()[1]
+        dht_port = dht_peer.getsockname()[1]
+        tracker = Tracker([("127.0.0.1", tracker_port)])
+        stack.callback(tracker.stop)
+        download = Download(stack, 0)
+        metadata = {"announce": f"http://127.0.0.1:{tracker.port}/",
+                    "nodes": [["127.0.0.1", dht_node.getsockname()[1]]],
+                    "info": download.info}
+        listen = launch(download, stack, metadata, ["--no-loopback", "--debug"])
+        data, address = dht_node.recvfrom(4096)
+        query = bdecode(data)
+        assert query[b"q"] == b"get_peers"
+        compact = socket.inet_aton("127.0.0.1") + struct.pack(">H", dht_port)
+        dht_node.sendto(benc({"t": query[b"t"], "y": "r",
+                             "r": {"id": b"A" * 20, "values": [compact]}}), address)
+
+        for port in (tracker_port, dht_port):
+            assert wait_log(download.directory, f"Skipping loopback peer 127.0.0.1:{port}"), read_log(download.directory)
+        assert wait_log(download.directory, "DHT lookup finished: 1 nodes replied")
+        assert "DHT get_peers returned 1 peer candidates" in read_log(download.directory)
+        with socket.create_connection(("127.0.0.1", listen), timeout=3) as incoming:
+            incoming.sendall(b"\x13BitTorrent protocol" + b"\0" * 8 + download.info_hash
+                             + b"-XX0002-abcdefghijkl")
+            assert recv_exact(incoming, 68)[28:48] == download.info_hash
+        assert stop(download.process, 5) == 0
+        for server in (tracker_peer, dht_peer):
+            server.setblocking(False)
+            try:
+                connection, _ = server.accept()
+            except BlockingIOError:
+                continue
+            connection.close()
+            raise AssertionError("an outgoing loopback connection reached the listener")
 
 
 def udp_tracker_case(ipv6):
@@ -241,6 +281,6 @@ def selection():
 
 
 if __name__ == "__main__":
-    tests = {"dht": dht, "trackers": trackers, "selection": selection}
+    tests = {"dht": dht, "trackers": trackers, "selection": selection, "no_loopback": no_loopback}
     tests[sys.argv[1]]()
     print(f"{sys.argv[1]} passed")

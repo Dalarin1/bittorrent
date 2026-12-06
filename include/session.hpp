@@ -37,12 +37,14 @@ struct App {
     int result = 0;
 
     App(const Torrent &torrent, const fs::path &destination, StorageOptions options,
-        tcp::endpoint endpoint, bool seed, bool dht_enabled, std::vector<std::string> bootstrap)
+        tcp::endpoint endpoint, bool seed, bool no_loopback, bool dht_enabled,
+        std::vector<std::string> bootstrap)
         : dht_bootstrap(std::move(bootstrap)) {
         // Prepare storage before opening any sockets.
         session.emplace(ctx, torrent, destination, options);
         auto &downloader = session->downloader;
         downloader.seed_after_complete = seed;
+        downloader.no_loopback = no_loopback;
         listener.emplace(ctx, endpoint,
             [this](const std::array<uint8_t, 20> &hash, tcp::socket &&socket, Peer peer, std::string_view peer_id) {
                 if (stopping || session->torrent_state.torrent.info_hash_raw != hash ||

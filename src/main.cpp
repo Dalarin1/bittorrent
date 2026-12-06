@@ -11,6 +11,7 @@ constexpr std::string_view help =
     "  -f, --folder DIRECTORY   Download directory (default: current directory)\n"
     "      --state-dir DIR      State directory (default: current directory)\n"
     "      --listen ADDRESS:PORT Listen address (default: 0.0.0.0:6888; 0 chooses a port)\n"
+    "      --no-loopback        Skip outgoing loopback peer candidates\n"
     "      --no-dht             Disable DHT discovery\n"
     "      --dht-bootstrap HOST:PORT  Override DHT bootstrap (repeatable)\n"
     "      --no-seed            Exit after the download is verified\n"
@@ -47,6 +48,7 @@ int main(int argc, char **argv) {
         tcp::endpoint listen(tcp::v4(), 6888);
         bool seed = true;
         bool dht = true;
+        bool no_loopback = false;
         std::vector<std::string> bootstrap;
         StorageOptions storage;
         fs::path torrent;
@@ -64,6 +66,8 @@ int main(int argc, char **argv) {
                 return 0;
             } else if (arg == "-d" || arg == "--debug") {
                 spdlog::set_level(spdlog::level::debug);
+            } else if (arg == "--no-loopback") {
+                no_loopback = true;
             } else if (arg == "--no-dht") {
                 dht = false;
             } else if (arg == "--dht-bootstrap") {
@@ -101,7 +105,7 @@ int main(int argc, char **argv) {
             throw std::runtime_error("--torrent is required. See --help.");
 
         Torrent metadata(torrent);
-        App app(metadata, destination, storage, listen, seed, dht, std::move(bootstrap));
+        App app(metadata, destination, storage, listen, seed, no_loopback, dht, std::move(bootstrap));
         return app.run();
     } catch (const std::exception &error) {
         spdlog::error("{}", error.what());
