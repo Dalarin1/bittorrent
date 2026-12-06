@@ -48,6 +48,11 @@ if(BUILD_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
             "${Python3_EXECUTABLE}" -u "${PROJECT_SOURCE_DIR}/tests/itest.py")
     set_tests_properties(bittorrent.integration PROPERTIES TIMEOUT 150)
 
+    add_test(NAME bittorrent.announce_cli
+        COMMAND "${CMAKE_COMMAND}" -E env "SHITTER_BIN=$<TARGET_FILE:main>"
+            "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/test_announce_cli.py")
+    set_tests_properties(bittorrent.announce_cli PROPERTIES TIMEOUT 40)
+
     add_test(NAME bittorrent.shutdown
         COMMAND "${CMAKE_COMMAND}" -E env "SHITTER_BIN=$<TARGET_FILE:main>"
             "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/test_shutdown.py")

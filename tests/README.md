@@ -33,3 +33,14 @@ cmake -S . -B build/sanitizers -DBITTORRENT_SANITIZERS=ON
 cmake --build build/sanitizers --parallel 1 --target storage_test test_state_files race_test
 ctest --test-dir build/sanitizers --output-on-failure -R 'bittorrent\.(storage_test|test_state_files|race)$'
 ```
+
+
+## Совместимость с libtorrent
+
+Дополнительная локальная проверка использует Python-модуль `libtorrent`.
+Она передаёт многофайловую раздачу с кусками по 16 МиБ в обоих направлениях
+и сравнивает содержимое. После сборки выполните:
+
+```sh
+SHITTER_BIN=./build/main python3 -B tests/test_libtorrent.py
+```

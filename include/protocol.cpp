@@ -250,7 +250,7 @@ awaitable<AsyncHttpConn::response> AsyncHttpConn::async_get(
     auto result = co_await race::with_timeout(async_get_impl(std::move(path)), timeout);
     if (!result) {
         spdlog::warn("Tracker request timed out");
-        co_return response{false, 0, {}};
+        co_return response{false, 0, {}, "Tracker request timed out"};
     }
     co_return std::move(*result);
 }
@@ -258,7 +258,7 @@ awaitable<AsyncHttpConn::response> AsyncHttpConn::async_get(
 awaitable<AsyncHttpConn::response> AsyncHttpConn::async_get_impl(std::string path) {
     if (protocol == "udp") {
         spdlog::warn("UDP trackers are not supported");
-        co_return response{false, 0, {}};
+        co_return response{false, 0, {}, "UDP trackers are not supported"};
     }
     try {
         tcp::resolver resolver(ctx);
@@ -283,6 +283,6 @@ awaitable<AsyncHttpConn::response> AsyncHttpConn::async_get_impl(std::string pat
         co_return co_await do_request(socket, host_header, path);
     } catch (const std::exception &error) {
         spdlog::warn("Tracker request failed: {}", error.what());
-        co_return response{false, 0, {}};
+        co_return response{false, 0, {}, error.what()};
     }
 }

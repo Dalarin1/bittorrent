@@ -39,6 +39,7 @@ struct AsyncHttpConn {
         bool success;
         int status_code;
         std::string data;
+        std::string error;
     };
 
     AsyncHttpConn(asio::io_context &ioc, URL url) : ctx(ioc) {

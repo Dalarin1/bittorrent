@@ -1,5 +1,6 @@
 #include <chrono>
 #include "async.hpp"
+#include "disk.hpp"
 #include "defer.hpp"
 #include "race.hpp"
 
@@ -16,12 +17,14 @@ static constexpr size_t REQUEST_WINDOW = 8;
 static constexpr auto BLOCK_REQUEST_TIMEOUT = 30s;
 // Верхняя граница длины сообщения от пира (пир мог прислать 0xFFFFFFFF и заставить
 // нас выделить 4 ГБ).
-static constexpr uint32_t MAX_PEER_MESSAGE = 4 * 1024 * 1024;
+static constexpr uint32_t MAX_PEER_MESSAGE = 256 * 1024;
 // Отдача: самый большой блок, который мы согласны отдать за один Request
 static constexpr uint32_t MAX_REQUEST_LEN = 128 * 1024;
 // Сколько неотправленных данных можно накопить для одного пира. Нормальный пир
 // держит ~250 запросов по 16 КиБ (4 МиБ); больше -- значит нас заливают запросами.
-static constexpr size_t MAX_UPLOAD_QUEUE = 32 * 1024 * 1024;
+static constexpr size_t MAX_UPLOAD_QUEUE = 4 * 1024 * 1024;
+static constexpr size_t MAX_OUT_MESSAGES = 2048;
+
 // Мы сами шлём keep-alive, если ничего не писали столько времени
 static constexpr auto KEEPALIVE_EVERY = 90s;
 // Соединение, где ни нам, ни пиру ничего не нужно, закрываем через это время
@@ -183,6 +186,8 @@ awaitable<bool> PeerConn::do_handshake() {
         co_return false;
     if (wire::handshake_info_hash(resp.data()) != torrent_state.torrent.info_hash_raw)
         co_return false;
+    if (std::equal(resp.begin() + 48, resp.end(), torrent_state.client_id.begin()))
+        co_return false;
     co_return true;
 }
 
@@ -196,6 +201,12 @@ PeerConn::recv_message_timeout(std::chrono::seconds timeout) {
 // ───────────────────────────── очередь отправки ─────────────────────────────
 
 void PeerConn::push_out(Out o) {
+    if (out_queue.size() >= MAX_OUT_MESSAGES || o.data.size() > MAX_UPLOAD_QUEUE - out_queue_bytes) {
+        spdlog::warn("[{}] Peer output queue limit exceeded", peer.str());
+        asio::error_code error;
+        conn.sock.close(error);
+        return;
+    }
     out_queue_bytes += o.data.size();
     out_queue.push_back(std::move(o));
     out_signal.cancel(); // разбудить писателя (если он спит)
@@ -398,20 +409,20 @@ void PeerConn::try_request() {
 
 // ───────────────────────────── скачивание ─────────────────────────────
 
-void PeerConn::handle_piece(const Message &msg) {
+awaitable<void> PeerConn::handle_piece(const Message &msg) {
     if (current_piece < 0 || msg.index != static_cast<uint32_t>(current_piece))
-        return;
+        co_return;
 
     const auto request = find_request(msg.begin);
     if (request == outstanding.end() || !request->sent || msg.data.size() != request->length)
-        return;
+        co_return;
 
     auto &piece = torrent_state.pieces[msg.index];
     std::vector<uint8_t> completed_buffer;
     {
         std::lock_guard<std::mutex> lock(piece.mut);
         if (piece.state != PieceStatus::State::Downloading || piece.owner != this)
-            return;
+            co_return;
         if (piece.buffer.empty())
             piece.buffer.resize(piece.total_size);
 
@@ -427,22 +438,29 @@ void PeerConn::handle_piece(const Message &msg) {
 
     if (completed_buffer.empty()) {
         fill_request_window();
-        return;
+        co_return;
     }
 
     // Disconnect on a bad hash so that a different peer can claim this piece.
     // on_exit releases the piece on both hash and disk failures.
-    if (sha1(completed_buffer) != torrent_state.torrent.info.pieces[msg.index])
-        throw std::runtime_error("Wrong SHA1 for piece " + std::to_string(msg.index));
-
     const auto offset = static_cast<uint64_t>(msg.index) * torrent_state.torrent.info.piece_length;
-    if (!torrent_state.write_range(offset, completed_buffer.data(), completed_buffer.size()))
+    enum class WriteResult { Ok, BadHash, DiskError };
+    const auto result = co_await run_disk(torrent_state.disk, [&, offset] {
+        if (sha1(completed_buffer) != torrent_state.torrent.info.pieces[msg.index])
+            return WriteResult::BadHash;
+        if (!torrent_state.write_range(offset, completed_buffer.data(), completed_buffer.size()))
+            return WriteResult::DiskError;
+        return WriteResult::Ok;
+    });
+    if (result == WriteResult::BadHash)
+        throw std::runtime_error("Wrong SHA1 for piece " + std::to_string(msg.index));
+    if (result == WriteResult::DiskError)
         throw std::runtime_error("Disk write failed for piece " + std::to_string(msg.index));
+    std::vector<uint8_t>().swap(completed_buffer);
 
     {
         std::lock_guard<std::mutex> lock(piece.mut);
         piece.state = PieceStatus::State::Done;
-        piece.owner = nullptr;
     }
     release_current_piece();
     spdlog::info("[{}] Piece {} written to disk", peer.str(), msg.index);
@@ -454,9 +472,9 @@ void PeerConn::handle_piece(const Message &msg) {
 
 // ───────────────────────────── отдача ─────────────────────────────
 
-void PeerConn::handle_request(const Message &msg) {
+awaitable<void> PeerConn::handle_request(const Message &msg) {
     if (am_choking) {
-        return; // пир choke'нут: его запросы игнорируем (так по протоколу)
+        co_return; // пир choke'нут: его запросы игнорируем (так по протоколу)
     }
     // Поля приходят от удалённого пира -- проверяем, иначе чтение за границами.
     if (msg.index >= torrent_state.pieces.size() || msg.length == 0 ||
@@ -468,19 +486,20 @@ void PeerConn::handle_request(const Message &msg) {
     {
         std::lock_guard<std::mutex> lock(torrent_state.pieces[msg.index].mut);
         if (torrent_state.pieces[msg.index].state != PieceStatus::State::Done) {
-            return; // этого куска у нас (ещё) нет
+            co_return; // этого куска у нас (ещё) нет
         }
     }
-    if (out_queue_bytes > MAX_UPLOAD_QUEUE) {
-        throw std::runtime_error("peer flooded us with requests");
-    }
-
     std::vector<uint8_t> block;
-    if (!torrent_state.read_block(msg.index, msg.begin, msg.length, block)) {
+    const bool read = co_await run_disk(torrent_state.disk, [&] {
+        return torrent_state.read_block(msg.index, msg.begin, msg.length, block);
+    });
+    if (!read) {
         spdlog::error("[{}] Cannot read block {}:{}+{} from disk", peer.str(), msg.index,
                       msg.begin, msg.length);
-        return;
+        co_return;
     }
+    if (am_choking)
+        co_return;
     Out o;
     o.data = wire::piece(msg.index, msg.begin, block.data(), block.size());
     o.kind = Out::Kind::UploadBlock;
@@ -560,11 +579,11 @@ awaitable<void> PeerConn::reader() {
 
         case MessageType::Piece:
             torrent_state.received_bytes += msg.data.size();
-            handle_piece(msg);
+            co_await handle_piece(msg);
             break;
 
         case MessageType::Request:
-            handle_request(msg);
+            co_await handle_request(msg);
             break;
 
         case MessageType::Cancel:

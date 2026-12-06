@@ -141,8 +141,8 @@ struct PeerConn {
     awaitable<void> housekeeper();
     void on_exit();
     void send_bitfield_if_any();
-    void handle_piece(const Message &msg);
-    void handle_request(const Message &msg);
+    awaitable<void> handle_piece(const Message &msg);
+    awaitable<void> handle_request(const Message &msg);
 };
 
 #endif // INCLUDE_ASYNC_HPP_

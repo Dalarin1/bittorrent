@@ -134,6 +134,7 @@ struct PieceOrderer {
 struct StorageOptions {
     bool reuse_existing = false;
     bool legacy_layout = false;
+    fs::path state_directory;
 };
 
 struct TorrentState {
@@ -147,6 +148,9 @@ struct TorrentState {
 
     std::set<std::unique_ptr<TorFile>, TorFileOffsetComparer> torfiles;
 
+    asio::thread_pool disk{1};
+    static constexpr uint64_t PIECE_BUFFER_BUDGET = 128 * 1024 * 1024;
+    uint64_t reserved_piece_bytes = 0;
     PieceOrderer piece_orderer;
 
     TorrentState(const Torrent &t, fs::path dest_folder, StorageOptions options = {});
@@ -161,6 +165,7 @@ struct TorrentState {
 
     // сохранение и загрузка из файла
     bool try_save() const;
+    asio::awaitable<bool> save_async();
     // отдача
     std::vector<uint8_t> get_piece_by_index(size_t index) const;
 
@@ -180,6 +185,8 @@ struct TorrentState {
     uint64_t verified_bytes() const;
 
   private:
+    std::string snapshot_state() const;
+    bool write_state(std::string_view data) const;
     fs::path state_path;
     std::string layout_id;
 

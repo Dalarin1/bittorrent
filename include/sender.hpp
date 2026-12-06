@@ -13,7 +13,7 @@ struct Listener {
     /// Вызывается после успешного handshake. Должен вернуть true, если торрент
     /// найден и сокет принят; иначе соединение будет закрыто.
     using Dispatcher =
-        std::function<bool(const std::array<uint8_t, 20> &, tcp::socket &&, Peer)>;
+        std::function<bool(const std::array<uint8_t, 20> &, tcp::socket &&, Peer, std::string_view)>;
 
     asio::io_context &ctx;
     tcp::acceptor acceptor;

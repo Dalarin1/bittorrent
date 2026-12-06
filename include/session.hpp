@@ -42,8 +42,9 @@ struct App {
         auto &downloader = session->downloader;
         downloader.seed_after_complete = seed;
         listener.emplace(ctx, endpoint,
-            [this](const std::array<uint8_t, 20> &hash, tcp::socket &&socket, Peer peer) {
-                if (stopping || session->torrent_state.torrent.info_hash_raw != hash)
+            [this](const std::array<uint8_t, 20> &hash, tcp::socket &&socket, Peer peer, std::string_view peer_id) {
+                if (stopping || session->torrent_state.torrent.info_hash_raw != hash ||
+                    peer_id == session->torrent_state.client_id)
                     return false;
                 session->downloader.add_incoming(std::move(socket), peer);
                 return true;

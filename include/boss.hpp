@@ -27,28 +27,32 @@ struct PeerHandle {
 struct Downloader {
     TorrentState &ts;
     asio::io_context &ctx;
-    std::string announce_host;
     std::string announce_path;
     AsyncHttpConn async_http_tracker_conn;
-    std::set<Peer, PeerComparer> peer_list;
+    struct Candidate {
+        std::chrono::steady_clock::time_point seen;
+        std::chrono::steady_clock::time_point retry{};
+        unsigned failures = 0;
+    };
+    std::map<Peer, Candidate, PeerComparer> peer_list;
     std::set<Peer, PeerComparer> connected_peers;
     std::list<PeerHandle> peer_handles;
-    std::set<Peer, PeerComparer> bad_peers; // (больше не используется, см. retry_after)
-    // когда можно снова пробовать подключиться к пиру (после обрыва / отказа)
-    std::map<Peer, std::chrono::steady_clock::time_point, PeerComparer> retry_after;
-    static constexpr size_t MAX_CONNECTIONS = 50;
-    std::string client_id = "-BT7105-123456789101";
+    static constexpr size_t MAX_CONNECTIONS = 64;
+    static constexpr size_t MAX_OUTGOING = 50;
+    static constexpr size_t MAX_CANDIDATES = 1024;
+    size_t active_connections = 0;
     uint16_t port = 6888;
     int interval = 30;
 
-    std::chrono::steady_clock::time_point last_tracker_contact;
-    std::chrono::steady_clock::time_point last_progress;
-    std::chrono::steady_clock::time_point last_saved_progress;
-    uint64_t last_downloaded = 0;
+    std::chrono::steady_clock::time_point next_announce{};
+    std::chrono::steady_clock::time_point last_saved_progress = std::chrono::steady_clock::now();
+    std::chrono::steady_clock::time_point next_progress{};
+    unsigned tracker_failures = 0;
     bool started = false;
 
     bool seed_after_complete = true;  // продолжать раздавать после скачивания
     bool stop_requested = false;      // просили остановиться (Ctrl+C)
+    bool completion_scheduled = false;
     bool completed_announced = false; // 'completed' шлётся один раз, при переходе в done
 
     // Все живые соединения (и входящие, и исходящие): по ним рассылаем Have и
@@ -62,12 +66,8 @@ struct Downloader {
     static constexpr size_t UNCHOKE_SLOTS = 4;
 
     Downloader(TorrentState &_ts, asio::io_context &_ctx)
-        : ts(_ts), ctx(_ctx), announce_host(get_url_hostname(ts.torrent.announce_url)),
-          announce_path(get_url_path(ts.torrent.announce_url)),
-          async_http_tracker_conn(_ctx, parse_url(ts.torrent.announce_url)),
-          last_tracker_contact(std::chrono::steady_clock::now()),
-          last_progress(std::chrono::steady_clock::now()),
-          last_saved_progress(std::chrono::steady_clock::now()) {}
+        : ts(_ts), ctx(_ctx), announce_path(get_url_path(ts.torrent.announce_url)),
+          async_http_tracker_conn(_ctx, parse_url(ts.torrent.announce_url)) {}
 
     awaitable<void> run() {
         if (ts.is_done()) {
@@ -79,87 +79,49 @@ struct Downloader {
             completed_announced = true; // 'completed' шлётся только при переходе в done
         }
 
-        if (!started) {
-            try {
-                co_await async_send_start_and_recv_peers();
-                started = true;
-            } catch (const std::exception &e) {
-                // Раньше тут был co_return: один сбойный ответ трекера при старте
-                // молча убивал всю загрузку. Теперь повторим из основного цикла.
-                spdlog::warn("Failed to notify tracker on startup: {} (will retry)",
-                             e.what());
-                last_tracker_contact = std::chrono::steady_clock::now() -
-                                       std::chrono::seconds(std::max(0, interval - 15));
-            }
-        }
-        if (stop_requested)
-            co_return;
-        spawn_new_peers();
-
         asio::steady_timer timer(ctx);
-
         while (!stop_requested) {
-            timer.expires_after(asio::chrono::seconds(1));
-            co_await timer.async_wait(asio::use_awaitable);
-
-            if (stop_requested)
-                break;
-            auto now = std::chrono::steady_clock::now();
-
-            if (ts.is_done()) {
-                if (!completed_announced) {
-                    completed_announced = true;
-                    spdlog::info("Torrent {} done", ts.torrent.info_hash);
-                    try {
-                        co_await async_send_request("completed");
-                    } catch (const std::exception &e) {
-                        spdlog::warn("Failed to notify tracker about completion: {}",
-                                     e.what());
-                    }
-                    if (!seed_after_complete) {
-                        break;
-                    }
-                    spdlog::info("Seeding now (Ctrl+C to stop)");
-                }
-            } else {
-                auto cur_progress = ts.downloaded();
-                if (cur_progress > last_downloaded) {
-                    last_downloaded = cur_progress;
-                    last_progress = now;
-                }
-
-                auto progress_elapsed =
-                    std::chrono::duration_cast<std::chrono::seconds>(now - last_progress)
-                        .count();
-                if (progress_elapsed > 40) {
-                    reconnect_peers();
-                    last_progress = now; // сбрасываем таймер
-                }
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= next_progress) {
+                spdlog::info("Progress: {} / {} bytes verified, {} bytes received, {} peers",
+                             ts.verified_bytes(), ts.torrent.total_length,
+                             ts.received_bytes.load(), active_connections);
+                next_progress = now + std::chrono::seconds(5);
             }
 
-            if (stop_requested)
-                break;
-
-            // проверка трекера
-            auto tracker_elapsed = std::chrono::duration_cast<std::chrono::seconds>(
-                                       now - last_tracker_contact)
-                                       .count();
-            if (tracker_elapsed >= interval) {
+            const bool completed = ts.is_done() && !completed_announced;
+            if (completed && !completion_scheduled) {
+                next_announce = now;
+                completion_scheduled = true;
+            }
+            if (now >= next_announce) {
+                const std::string event = !started ? "started" : completed ? "completed" : "";
                 try {
-                    if (!started) {
-                        co_await async_send_start_and_recv_peers();
+                    const auto response = co_await async_send_request(event);
+                    apply_tracker_response(parse_tracker_response(response));
+                    tracker_failures = 0;
+                    next_announce = std::chrono::steady_clock::now() +
+                        std::chrono::seconds(event == "started" && completed ? 0 : interval);
+                    if (event == "started") {
                         started = true;
-                    } else {
-                        co_await async_send_empty_and_recv_peers();
+                        spdlog::debug("RET async_send_start_and_recv_peers");
+                    } else if (event == "completed") {
+                        completed_announced = true;
+                        spdlog::info("Torrent {} done", ts.torrent.info_hash);
+                        if (seed_after_complete)
+                            spdlog::info("Seeding now (Ctrl+C to stop)");
                     }
-                    last_tracker_contact = now;
-                } catch (const std::exception &e) {
-                    spdlog::warn("Tracker re-announce failed: {}", e.what());
-                    // Раньше last_tracker_contact тут не обновлялся и трекер
-                    // долбили запросом каждую секунду. Повтор через ~60 с.
-                    last_tracker_contact =
-                        now - std::chrono::seconds(std::max(0, interval - 60));
+                } catch (const std::exception &error) {
+                    if (stop_requested)
+                        break;
+                    const auto retry = std::chrono::seconds(2u << std::min(tracker_failures++, 6u));
+                    next_announce = std::chrono::steady_clock::now() + retry;
+                    spdlog::warn("{}: {} (retry in {}s)",
+                        started ? "Tracker re-announce failed" : "Failed to notify tracker on startup",
+                        error.what(), retry.count());
                 }
+                if (!seed_after_complete && completed && (!started || event == "completed"))
+                    break;
             }
 
             if (stop_requested)
@@ -178,12 +140,14 @@ struct Downloader {
                                     .count();
             if (save_elapsed > 10) {
                 try {
-                    ts.try_save();
+                    co_await ts.save_async();
                 } catch (const std::exception &e) {
                     spdlog::error("Failed to save state: {}", e.what());
                 }
                 last_saved_progress = now;
             }
+            timer.expires_after(std::chrono::seconds(1));
+            co_await timer.async_wait(asio::use_awaitable);
         }
     }
 
@@ -200,9 +164,12 @@ struct Downloader {
             drain.expires_after(std::chrono::milliseconds(10));
             co_await drain.async_wait(asio::use_awaitable);
         }
-        const bool saved = ts.try_save();
-        if (started)
-            co_await async_send_request("stopped", std::chrono::seconds(2));
+        const bool saved = co_await ts.save_async();
+        if (started) {
+            const auto response = co_await async_send_request("stopped", std::chrono::seconds(2));
+            if (!response.success && response.status_code != 0)
+                spdlog::warn("Tracker refused stopped announce (HTTP {})", response.status_code);
+        }
         co_return saved;
     }
 
@@ -210,10 +177,12 @@ struct Downloader {
 
     /// Принять входящее соединение (handshake пира уже прочитан Listener'ом).
     void add_incoming(tcp::socket sock, Peer peer) {
-        if (stop_requested || conns.size() >= MAX_CONNECTIONS + 20) {
+        if (stop_requested || active_connections >= MAX_CONNECTIONS ||
+            peer_handles.size() >= 2 * MAX_CONNECTIONS) {
             return; // сокет закроется деструктором
         }
         auto &handle = peer_handles.emplace_back(peer);
+        ++active_connections;
         asio::co_spawn(
             ctx,
             [this, peer, s = std::move(sock)]() mutable -> awaitable<void> {
@@ -230,7 +199,7 @@ struct Downloader {
                 }
             },
             asio::bind_cancellation_slot(handle.cancel.slot(),
-                [&handle](std::exception_ptr error) { finish_peer(handle, error); }));
+                [this, &handle](std::exception_ptr error) { finish_peer(handle, error); }));
     }
 
     // ───────────── реестр соединений, Have и choker ─────────────
@@ -333,21 +302,29 @@ struct Downloader {
             "&uploaded=" + std::to_string(ts.uploaded_bytes.load()) +
             "&downloaded=" + std::to_string(ts.received_bytes.load()) +
             "&left=" + std::to_string(ts.torrent.total_length - ts.verified_bytes()) +
-            "&compact=1" + "&event=" + event;
+            "&compact=1" + (event.empty() ? "" : "&event=" + event);
         // clang-format on
-        try {
-            auto res = co_await async_http_tracker_conn.async_get(path, timeout);
-            spdlog::debug("RET async_send_request");
-            co_return res;
-        } catch (std::exception &e) {
-            spdlog::error("WHOA WHOA {}", e.what());
-        }
-        co_return AsyncHttpConn::response{false, 404, "OLEG"};
+        co_return co_await async_http_tracker_conn.async_get(path, timeout);
     }
 
-    void add_peers(std::vector<Peer> peers){
-        for(auto i: peers){
-            peer_list.insert(i);
+    void add_peers(std::vector<Peer> peers) {
+        const auto now = std::chrono::steady_clock::now();
+        for (const auto &peer : peers) {
+            if (peer.port == 0)
+                continue;
+            if (auto existing = peer_list.find(peer); existing != peer_list.end()) {
+                existing->second.seen = now;
+                continue;
+            }
+            if (peer_list.size() == MAX_CANDIDATES) {
+                const auto stale = std::find_if(peer_list.begin(), peer_list.end(), [&](const auto &entry) {
+                    return !connected_peers.contains(entry.first) && now - entry.second.seen > std::chrono::minutes(2);
+                });
+                if (stale == peer_list.end())
+                    break;
+                peer_list.erase(stale);
+            }
+            peer_list.emplace(peer, Candidate{now});
         }
     }
 
@@ -355,6 +332,8 @@ struct Downloader {
     // Разбирает ответ трекера и бросает исключение с понятным текстом, если
     // запрос не удался или трекер вернул "failure reason".
     static BencodeVal parse_tracker_response(const AsyncHttpConn::response &ans) {
+        if (ans.status_code == 0)
+            throw std::runtime_error(ans.error.empty() ? "Tracker transport failed" : ans.error);
         if (!ans.success) {
             throw std::runtime_error("tracker request failed (status " +
                                      std::to_string(ans.status_code) + ")");
@@ -372,42 +351,24 @@ struct Downloader {
         return resp;
     }
 
-    void apply_tracker_peers(const BencodeVal &resp) {
-        const auto &d = resp.get_dict();
-        auto it = d.find("peers");
-        // peers может отсутствовать (например, пустой ответ или только peers6)
-        if (it != d.end()) {
-            update_peer_list(it->second.get_str());
+    void apply_tracker_response(const BencodeVal &resp) {
+        const auto &dict = resp.get_dict();
+        auto new_interval = interval;
+        if (const auto found = dict.find("interval"); found != dict.end()) {
+            if (!found->second.is_int() || found->second.get_int() < 1)
+                throw std::runtime_error("Invalid tracker interval");
+            new_interval = static_cast<int>(std::min<int64_t>(found->second.get_int(), 86400));
         }
+        // peers may be absent, for example when the response only carries peers6.
+        if (const auto found = dict.find("peers"); found != dict.end()) {
+            const auto &peers = found->second.get_str();
+            if (peers.size() % 6 != 0)
+                throw std::runtime_error("Invalid compact peer list");
+            add_peers(parse_peers(peers.substr(0, MAX_CANDIDATES * 6)));
+        }
+        interval = new_interval;
     }
 
-    awaitable<void> async_send_start_and_recv_peers() {
-        spdlog::debug("CALL async_send_start_and_recv_peers");
-        auto ans = co_await async_send_request("started");
-        BencodeVal resp_decoded = parse_tracker_response(ans);
-        try {
-            interval = resp_decoded.get_dict().at("interval").get_int();
-        } catch (const std::exception &e) {
-            interval = 30;
-        }
-        apply_tracker_peers(resp_decoded);
-        spdlog::debug("RET async_send_start_and_recv_peers");
-    }
-
-    awaitable<void> async_send_empty_and_recv_peers() {
-        spdlog::debug("CALL async_send_empty_and_recv_peers");
-        auto ans = co_await async_send_request();
-        BencodeVal resp_decoded = parse_tracker_response(ans);
-        apply_tracker_peers(resp_decoded);
-        spdlog::debug("RET async_send_empty_and_recv_peers");
-    }
-
-    void update_peer_list(const std::string &peers_str) {
-        auto peers = parse_peers(peers_str);
-        for (auto &p : peers) {
-            peer_list.emplace(p);
-        }
-    }
     void spawn_new_peers() {
         using namespace std::chrono_literals;
         spdlog::debug("Spawning new peers");
@@ -419,27 +380,34 @@ struct Downloader {
             return h.finished && now - h.finished_at > 5s;
         });
 
-        for (auto peer : peer_list) {
-            if (connected_peers.size() >= MAX_CONNECTIONS) {
+        std::erase_if(peer_list, [&](const auto &entry) {
+            return !connected_peers.contains(entry.first) && now - entry.second.seen > 30min;
+        });
+        size_t attempts = 0;
+        for (auto &[peer, candidate] : peer_list) {
+            if (active_connections >= MAX_CONNECTIONS || connected_peers.size() >= MAX_OUTGOING ||
+                attempts == 8) {
                 break;
             }
             if (connected_peers.count(peer)) {
                 continue;
             }
-            auto retry = retry_after.find(peer);
-            if (retry != retry_after.end() && retry->second > now) {
-                continue; // недавно обрывался -- даём ему отдохнуть
-            }
+            if (candidate.retry > now)
+                continue;
             connected_peers.emplace(peer);
-            auto& handle = peer_handles.emplace_back(peer);
+            ++attempts;
+            ++active_connections;
+            auto &handle = peer_handles.emplace_back(peer);
             asio::co_spawn(
                 ctx,
                 [this, peer]() -> awaitable<void> {
                     // сколько ждать до следующей попытки подключения к этому пиру
                     auto delay = 30s;
+                    bool useful = false;
                     try {
                         auto pc = co_await PeerConn::connect(ctx, peer, ts, make_hooks());
                         co_await pc->run();
+                        useful = pc->downloaded_from_peer || pc->uploaded_to_peer;
                         if (pc->nothing_to_do) {
                             // друг другу не нужны; раздатчикам-сидам не стучимся часто
                             delay = ts.is_done() ? 600s : 120s;
@@ -461,7 +429,9 @@ struct Downloader {
                     // Освобождаем слот: раньше пир оставался в connected_peers
                     // навсегда и больше никогда не переподключался.
                     const auto t = std::chrono::steady_clock::now();
-                    retry_after[peer] = t + delay;
+                    auto &candidate = peer_list.at(peer);
+                    candidate.failures = useful ? 0 : std::min(candidate.failures + 1, 5u);
+                    candidate.retry = t + std::min(delay * (1u << candidate.failures), 15min + 0s);
                 },
                 asio::bind_cancellation_slot(handle.cancel.slot(),
                     [this, peer, &handle](std::exception_ptr error) {
@@ -470,7 +440,8 @@ struct Downloader {
                     }));
         }
     }
-    static void finish_peer(PeerHandle &handle, std::exception_ptr error) {
+    void finish_peer(PeerHandle &handle, std::exception_ptr error) {
+        --active_connections;
         handle.finished_at = std::chrono::steady_clock::now();
         handle.finished = true;
         if (!error)
@@ -484,16 +455,7 @@ struct Downloader {
         }
     }
 
-    void reconnect_peers() {
-        // Только отменяем. Раньше тут были peer_handles.clear() (уничтожал signal,
-        // пока корутина ещё держала его slot) и connected_peers.clear() (давал
-        // запустить дубликаты). Каждая корутина сама освободит свой слот при выходе.
-        for (auto &h : peer_handles) {
-            if (!h.finished)
-                h.cancel.emit(asio::cancellation_type::terminal);
-        }
-        spdlog::info("[{}] Reconnecting to peers", ts.torrent.info_hash);
-    }
+
 };
 
 #endif

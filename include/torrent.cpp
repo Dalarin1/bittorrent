@@ -1,4 +1,5 @@
 #include "torrent.hpp"
+#include "disk.hpp"
 #include "protocol.hpp"
 #include <limits>
 #include <optional>
@@ -40,7 +41,10 @@ TorrentState::TorrentState(const Torrent &t, fs::path dest_folder, StorageOption
     : torrent(t), piece_orderer(t.info.pieces.size()) {
     pieces.resize(t.info.pieces.size());
 
-    client_id = "-BT7105-123456789101";
+    client_id = "-BT0100-";
+    std::random_device random;
+    for (int i = 0; i < 12; ++i)
+        client_id += "0123456789abcdef"[random() & 15];
     for (size_t i = 0; i < pieces.size(); i++) {
         bool is_last = (i == pieces.size() - 1);
         pieces[i].total_size =
@@ -58,7 +62,9 @@ TorrentState::TorrentState(const Torrent &t, fs::path dest_folder, StorageOption
     std::string layout_key = legacy_layout ? "legacy\n" : "standard\n";
     layout_key.append(reinterpret_cast<const char *>(path_bytes.data()), path_bytes.size());
     layout_id = sha1_hex(layout_key);
-    state_path = fs::current_path() / (t.info_hash + "." + layout_id + ".state");
+    const auto state_directory = options.state_directory.empty()
+        ? fs::current_path() : fs::absolute(options.state_directory).lexically_normal();
+    state_path = state_directory / (t.info_hash + "." + layout_id + ".state");
 
     auto hint = read_state_hint(state_path, false);
     if (!hint && !fs::exists(state_path)) {
@@ -109,8 +115,10 @@ int TorrentState::claim_next_missing_piece(const std::vector<bool> &peer_bitfiel
         if (!peer_bitfield[i])
             continue;
         std::lock_guard<std::mutex> lock(pieces[i].mut);
-        if (pieces[i].state != PieceStatus::State::Missing)
+        if (pieces[i].state != PieceStatus::State::Missing ||
+            pieces[i].total_size > PIECE_BUFFER_BUDGET - reserved_piece_bytes)
             continue;
+        reserved_piece_bytes += pieces[i].total_size;
         pieces[i].state = PieceStatus::State::Downloading;
         pieces[i].owner = owner;
         pieces[i].buffer.clear();
@@ -125,11 +133,13 @@ void TorrentState::release_piece(size_t index, const void *owner) {
         return;
     std::lock_guard<std::mutex> lock(pieces[index].mut);
     auto &p = pieces[index];
-    if (p.owner == owner && (p.state == PieceStatus::State::Downloading ||
-                             p.state == PieceStatus::State::Verifying)) {
+    if (p.owner != owner)
+        return;
+    reserved_piece_bytes -= p.total_size;
+    p.owner = nullptr;
+    if (p.state != PieceStatus::State::Done) {
         p.state = PieceStatus::State::Missing;
-        p.owner = nullptr;
-        p.buffer.clear();
+        std::vector<uint8_t>().swap(p.buffer);
         p.downloaded = 0;
     }
 }
@@ -522,8 +532,17 @@ std::optional<std::vector<bool>> TorrentState::read_state_hint(const fs::path &p
 }
 
 bool TorrentState::try_save() const {
+    return files_built && write_state(snapshot_state());
+}
+
+asio::awaitable<bool> TorrentState::save_async() {
     if (!files_built)
-        return false;
+        co_return false;
+    const auto data = snapshot_state();
+    co_return co_await run_disk(disk, [&] { return write_state(data); });
+}
+
+std::string TorrentState::snapshot_state() const {
     std::string bitmap((pieces.size() + 7) / 8, '\0');
     for (size_t i = 0; i < pieces.size(); ++i) {
         if (pieces[i].state == PieceStatus::State::Done)
@@ -537,6 +556,10 @@ bool TorrentState::try_save() const {
         {"pieces", bencode_string(bitmap)},
     });
 
+    return data;
+}
+
+bool TorrentState::write_state(std::string_view data) const {
     auto temp = state_path;
     temp += "." + std::to_string(std::random_device{}()) + ".tmp";
     bool created = false;

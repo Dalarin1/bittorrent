@@ -88,7 +88,8 @@ awaitable<void> Listener::handle(tcp::socket &sock) {
             co_return;
         }
         auto info_hash = wire::handshake_info_hash(hs.data());
-        if (!dispatch || !dispatch(info_hash, std::move(sock), peer)) {
+        if (!dispatch || !dispatch(info_hash, std::move(sock), peer,
+                std::string_view(reinterpret_cast<const char *>(hs.data() + 48), 20))) {
             spdlog::debug("[{}] incoming: unknown torrent", peer.str());
         }
     } catch (const std::exception &e) {

@@ -55,5 +55,18 @@ int main() {
     // External truncation must be reported as a short read, not success.
     fs::resize_file("dest/t/b.bin", 1);
     CHECK(!ts.read_range(10000, back.data(), back.size()));
+    // Reserve without allocating buffers, then verify both release paths.
+    for (auto &piece : ts.pieces)
+        piece.total_size = 64 * 1024 * 1024;
+    int first_owner = 0, second_owner = 0;
+    CHECK(ts.claim_next_missing_piece({true, true, true}, &first_owner) == 0);
+    CHECK(ts.claim_next_missing_piece({true, true, true}, &second_owner) == 1);
+    CHECK(ts.claim_next_missing_piece({true, true, true}, &first_owner) == -1);
+    ts.pieces[0].state = PieceStatus::State::Done;
+    ts.release_piece(0, &first_owner);
+    CHECK(ts.claim_next_missing_piece({true, true, true}, &first_owner) == 2);
+    ts.release_piece(1, &second_owner);
+    ts.release_piece(2, &first_owner);
+    CHECK(ts.reserved_piece_bytes == 0);
     std::cout << (fails ? "FAILURES: " : "ALL OK ") << fails << "\n"; return fails;
 }
