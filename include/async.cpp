@@ -34,7 +34,7 @@ static constexpr auto USELESS_AFTER = 60s;
 
 awaitable<AsyncConn> AsyncConn::connect(asio::io_context &ctx, Peer peer) {
     AsyncConn c(ctx);
-    asio::ip::tcp::endpoint ep(asio::ip::address_v4(peer.ntohl_ip()), peer.port);
+    const auto ep = peer.endpoint();
 
     // with_timeout пробрасывает ошибку подключения сразу (отказ, недоступна сеть), а не
     // после истечения таймера
@@ -250,6 +250,31 @@ void PeerConn::cancel_queued(uint32_t index, uint32_t begin, uint32_t length) {
     }
 }
 
+void PeerConn::cancel_download(uint32_t index, uint32_t begin, uint32_t length) {
+    if (current_piece < 0 || index != static_cast<uint32_t>(current_piece))
+        return;
+    const auto request = find_request(begin);
+    if (request != outstanding.end()) {
+        if (request->sent) {
+            enqueue(wire::cancel(index, begin, length));
+        } else {
+            for (auto it = out_queue.begin(); it != out_queue.end(); ++it) {
+                if (it->kind == Out::Kind::DownloadRequest && it->index == index && it->begin == begin) {
+                    out_queue_bytes -= it->data.size();
+                    out_queue.erase(it);
+                    break;
+                }
+            }
+        }
+        outstanding.erase(request);
+    }
+    const auto &piece = torrent_state.pieces[index];
+    if (piece.owner != this && piece.duplicate_owner != this)
+        release_current_piece();
+    else if (!peer_choking && piece.state == PieceStatus::State::Downloading)
+        fill_request_window();
+}
+
 awaitable<void> PeerConn::writer() {
     auto cs = co_await asio::this_coro::cancellation_state;
     for (;;) {
@@ -365,6 +390,9 @@ void PeerConn::send_bitfield_if_any() {
 
 void PeerConn::on_exit() {
     release_current_piece();
+    for (size_t i = 0; i < bitfield.size(); ++i)
+        if (bitfield[i])
+            --torrent_state.availability[i];
     out_queue.clear();
     out_queue_bytes = 0;
     if (opened && hooks.on_close) {
@@ -374,15 +402,18 @@ void PeerConn::on_exit() {
 
 void PeerConn::fill_request_window() {
     const auto index = static_cast<uint32_t>(current_piece);
-    const auto total = torrent_state.pieces[index].total_size;
+    const auto &piece = torrent_state.pieces[index];
+    const auto total = piece.total_size;
     while (outstanding.size() < REQUEST_WINDOW && next_request_offset < total) {
         const auto begin = next_request_offset;
         const auto length = std::min(wire::BLOCK_SIZE, total - begin);
+        next_request_offset += length;
+        if (piece.received_blocks[begin / wire::BLOCK_SIZE])
+            continue;
         outstanding.push_back({begin, length,
                                std::chrono::steady_clock::now() + BLOCK_REQUEST_TIMEOUT});
         push_out({wire::request(index, begin, length), Out::Kind::DownloadRequest,
                   index, begin, length});
-        next_request_offset += length;
     }
 }
 
@@ -421,8 +452,11 @@ awaitable<void> PeerConn::handle_piece(const Message &msg) {
     std::vector<uint8_t> completed_buffer;
     {
         std::lock_guard<std::mutex> lock(piece.mut);
-        if (piece.state != PieceStatus::State::Downloading || piece.owner != this)
+        const auto block = msg.begin / wire::BLOCK_SIZE;
+        if (piece.state != PieceStatus::State::Downloading ||
+            (piece.owner != this && piece.duplicate_owner != this) || piece.received_blocks[block])
             co_return;
+        piece.received_blocks[block] = true;
         if (piece.buffer.empty())
             piece.buffer.resize(piece.total_size);
 
@@ -433,9 +467,13 @@ awaitable<void> PeerConn::handle_piece(const Message &msg) {
         if (piece.downloaded == piece.total_size) {
             completed_buffer = std::move(piece.buffer);
             piece.state = PieceStatus::State::Verifying;
+            piece.owner = this;
+            piece.duplicate_owner = nullptr;
         }
     }
 
+    if (hooks.on_block)
+        hooks.on_block(*this, msg.index, msg.begin, static_cast<uint32_t>(msg.data.size()));
     if (completed_buffer.empty()) {
         fill_request_window();
         co_return;
@@ -556,6 +594,7 @@ awaitable<void> PeerConn::reader() {
                     bitfield.resize(total, false);
                 if (!bitfield[msg.index]) {
                     bitfield[msg.index] = true;
+                    ++torrent_state.availability[msg.index];
                     try_request();
                 }
             }
@@ -570,8 +609,16 @@ awaitable<void> PeerConn::reader() {
                 co_return;
             }
             bitfield.resize(total);
-            for (size_t i = 0; i < total; ++i)
-                bitfield[i] = (msg.data[i / 8] >> (7 - i % 8)) & 1;
+            for (size_t i = 0; i < total; ++i) {
+                const bool present = (msg.data[i / 8] >> (7 - i % 8)) & 1;
+                if (present != bitfield[i]) {
+                    if (present)
+                        ++torrent_state.availability[i];
+                    else
+                        --torrent_state.availability[i];
+                    bitfield[i] = present;
+                }
+            }
             spdlog::info("[{}] Got bitfield", peer.str());
             try_request();
             break;

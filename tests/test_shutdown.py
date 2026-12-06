@@ -63,7 +63,8 @@ def unavailable_listener(root):
         tracker = Tracker()
         stack.callback(tracker.stop)
         setup(root, set(), tracker)
-        process = start(root, ["-d", "--listen", f"127.0.0.1:{tcp.getsockname()[1]}"])
+        process = start(root, ["-d", "--listen", f"127.0.0.1:{tcp.getsockname()[1]}",
+                               "--dht-bootstrap", "127.0.0.1:1"])
         stack.callback(stop, process, 3)
         started(tracker, root)
         assert tracker.log[0]["port"] == "0", tracker.log

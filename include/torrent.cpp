@@ -1,4 +1,5 @@
 #include "torrent.hpp"
+#include "wire.hpp"
 #include "disk.hpp"
 #include "protocol.hpp"
 #include <limits>
@@ -12,27 +13,30 @@
 // ─── Peer ────────────────────────────────────────────────────────────────────
 
 std::string Peer::ip_str() const {
-    return std::to_string(ip[0]) + "." + std::to_string(ip[1]) + "." +
-           std::to_string(ip[2]) + "." + std::to_string(ip[3]);
+    return endpoint().address().to_string();
 }
 std::string Peer::port_str() const { return std::to_string(port); }
-std::string Peer::str() const { return ip_str() + ":" + port_str(); }
+std::string Peer::str() const {
+    return ipv6 ? "[" + ip_str() + "]:" + port_str() : ip_str() + ":" + port_str();
+}
 
-std::vector<Peer> parse_peers(const std::string &peers_binary) {
-    std::vector<Peer> res;
-    res.reserve(peers_binary.size() / 6);
-    Peer tmp = Peer();
-    for (size_t i = 0; i + 5 < peers_binary.size(); i += 6) {
-        tmp.ip[0] = static_cast<uint8_t>(peers_binary[i]);
-        tmp.ip[1] = static_cast<uint8_t>(peers_binary[i + 1]);
-        tmp.ip[2] = static_cast<uint8_t>(peers_binary[i + 2]);
-        tmp.ip[3] = static_cast<uint8_t>(peers_binary[i + 3]);
-        tmp.port = static_cast<uint8_t>(peers_binary[i + 4]) << 8 |
-                   static_cast<uint8_t>(peers_binary[i + 5]);
-        res.push_back(tmp);
+std::vector<Peer> parse_peers(const std::string &peers_binary, bool ipv6) {
+    std::vector<Peer> peers;
+    const size_t width = ipv6 ? 16 : 4;
+    for (size_t i = 0; i + width + 2 <= peers_binary.size(); i += width + 2) {
+        const auto *data = reinterpret_cast<const uint8_t *>(peers_binary.data() + i);
+        const auto port = static_cast<uint16_t>((uint16_t(data[width]) << 8) | data[width + 1]);
+        if (ipv6) {
+            asio::ip::address_v6::bytes_type bytes{};
+            std::copy_n(data, width, bytes.begin());
+            peers.push_back(Peer::from_endpoint({asio::ip::address_v6(bytes), port}));
+        } else {
+            asio::ip::address_v4::bytes_type bytes{};
+            std::copy_n(data, width, bytes.begin());
+            peers.push_back(Peer::from_endpoint({asio::ip::address_v4(bytes), port}));
+        }
     }
-    spdlog::debug("Parsed {} peers from binary", res.size());
-    return res;
+    return peers;
 }
 
 // ─── TorrentState ────────────────────────────────────────────────────────────
@@ -40,6 +44,7 @@ std::vector<Peer> parse_peers(const std::string &peers_binary) {
 TorrentState::TorrentState(const Torrent &t, fs::path dest_folder, StorageOptions options)
     : torrent(t), piece_orderer(t.info.pieces.size()) {
     pieces.resize(t.info.pieces.size());
+    availability.resize(pieces.size());
 
     client_id = "-BT0100-";
     std::random_device random;
@@ -111,19 +116,41 @@ int TorrentState::claim_next_missing_piece(const std::vector<bool> &peer_bitfiel
     // порядок блокировок везде один: pieces_mutex -> pieces[i].mut
     std::lock_guard<std::mutex> all(pieces_mutex);
     const size_t n = std::min(pieces.size(), peer_bitfield.size());
-    for (size_t i = 0; i < n; i++) {
-        if (!peer_bitfield[i])
-            continue;
-        std::lock_guard<std::mutex> lock(pieces[i].mut);
-        if (pieces[i].state != PieceStatus::State::Missing ||
-            pieces[i].total_size > PIECE_BUFFER_BUDGET - reserved_piece_bytes)
-            continue;
-        reserved_piece_bytes += pieces[i].total_size;
-        pieces[i].state = PieceStatus::State::Downloading;
-        pieces[i].owner = owner;
-        pieces[i].buffer.clear();
-        pieces[i].downloaded = 0;
-        return (int)i;
+    size_t chosen = n;
+    for (size_t i = 0; i < n; ++i) {
+        if (peer_bitfield[i] && pieces[i].state == PieceStatus::State::Missing &&
+            pieces[i].total_size <= PIECE_BUFFER_BUDGET - reserved_piece_bytes &&
+            (chosen == n || availability[i] < availability[chosen]))
+            chosen = i;
+    }
+    if (chosen != n) {
+        auto &piece = pieces[chosen];
+        piece.received_blocks.assign((piece.total_size + wire::BLOCK_SIZE - 1) / wire::BLOCK_SIZE, false);
+        reserved_piece_bytes += piece.total_size;
+        piece.state = PieceStatus::State::Downloading;
+        piece.owner = owner;
+        piece.downloaded = 0;
+        return static_cast<int>(chosen);
+    }
+
+    // Duplicate at most one owner per piece, and only for the final small tail.
+    size_t remaining = 0;
+    for (const auto &piece : pieces) {
+        if (piece.state == PieceStatus::State::Missing)
+            return -1;
+        if (piece.state == PieceStatus::State::Downloading) {
+            remaining += (piece.total_size - piece.downloaded + wire::BLOCK_SIZE - 1) / wire::BLOCK_SIZE;
+            if (remaining > 8)
+                return -1;
+        }
+    }
+    for (size_t i = 0; i < n; ++i) {
+        auto &piece = pieces[i];
+        if (peer_bitfield[i] && piece.state == PieceStatus::State::Downloading &&
+            piece.owner != owner && !piece.duplicate_owner) {
+            piece.duplicate_owner = owner;
+            return static_cast<int>(i);
+        }
     }
     return -1;
 }
@@ -131,16 +158,25 @@ int TorrentState::claim_next_missing_piece(const std::vector<bool> &peer_bitfiel
 void TorrentState::release_piece(size_t index, const void *owner) {
     if (index >= pieces.size())
         return;
-    std::lock_guard<std::mutex> lock(pieces[index].mut);
-    auto &p = pieces[index];
-    if (p.owner != owner)
+    auto &piece = pieces[index];
+    std::lock_guard<std::mutex> lock(piece.mut);
+    if (piece.duplicate_owner == owner) {
+        piece.duplicate_owner = nullptr;
         return;
-    reserved_piece_bytes -= p.total_size;
-    p.owner = nullptr;
-    if (p.state != PieceStatus::State::Done) {
-        p.state = PieceStatus::State::Missing;
-        std::vector<uint8_t>().swap(p.buffer);
-        p.downloaded = 0;
+    }
+    if (piece.owner != owner)
+        return;
+    if (piece.duplicate_owner) {
+        piece.owner = std::exchange(piece.duplicate_owner, nullptr);
+        return;
+    }
+    reserved_piece_bytes -= piece.total_size;
+    piece.owner = nullptr;
+    piece.received_blocks.clear();
+    if (piece.state != PieceStatus::State::Done) {
+        piece.state = PieceStatus::State::Missing;
+        std::vector<uint8_t>().swap(piece.buffer);
+        piece.downloaded = 0;
     }
 }
 
@@ -245,14 +281,65 @@ Torrent::Torrent(fs::path filename) {
     const auto &dict = dictionary(data, "root");
     const auto &metadata = dictionary(required(dict, "info"), "info");
 
-    announce_url = byte_string(required(dict, "announce"), "announce");
-    if (announce_url.empty() || std::any_of(announce_url.begin(), announce_url.end(),
-            [](unsigned char ch) { return ch <= 0x20 || ch == 0x7f; }))
-        invalid_metadata("announce", "expected a non-empty URL without whitespace or control characters");
-    const auto tracker = parse_url(announce_url);
-    if (tracker.host.empty() || (tracker.protocol != "http" && tracker.protocol != "https" &&
-                                 tracker.protocol != "udp"))
-        invalid_metadata("announce", "expected an HTTP, HTTPS or UDP tracker URL");
+    if (const auto flag = metadata.find("private"); flag != metadata.end())
+        private_torrent = unsigned_integer(flag->second, "private") != 0;
+
+    if (!private_torrent) {
+        if (const auto found = dict.find("nodes"); found != dict.end()) {
+            if (const auto *nodes = found->second.get_if_list()) {
+                for (const auto &value : *nodes) {
+                    const auto *node = value.get_if_list();
+                    if (!node || node->size() != 2)
+                        continue;
+                    const auto *host = (*node)[0].get_if_str();
+                    const auto *port = (*node)[1].get_if_int();
+                    if (host && !host->empty() && host->size() <= 253 && port && *port > 0 && *port <= 65535 &&
+                        std::all_of(host->begin(), host->end(), [](unsigned char ch) {
+                            return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                                   (ch >= '0' && ch <= '9') || ch == '.' || ch == '-';
+                        }))
+                        dht_nodes.push_back(*host + ":" + std::to_string(*port));
+                    if (dht_nodes.size() == 16)
+                        break;
+                }
+            }
+        }
+    }
+
+    const auto tracker_url = [](const BencodeVal &value) {
+        const auto &text = byte_string(value, "announce");
+        if (text.empty() || std::any_of(text.begin(), text.end(),
+                [](unsigned char ch) { return ch <= 0x20 || ch == 0x7f; }))
+            invalid_metadata("announce", "expected a URL without whitespace or control characters");
+        const auto url = parse_url(text);
+        if (url.host.empty() || (url.protocol != "http" && url.protocol != "https" &&
+                                 url.protocol != "udp"))
+            invalid_metadata("announce", "expected an HTTP, HTTPS or UDP tracker URL");
+        return text;
+    };
+    if (const auto tiers = dict.find("announce-list"); tiers != dict.end()) {
+        std::set<std::string> seen;
+        for (const auto &tier : list(tiers->second, "announce-list")) {
+            std::vector<std::string> urls;
+            for (const auto &value : list(tier, "announce-list tier")) {
+                auto url = tracker_url(value);
+                if (seen.insert(url).second)
+                    urls.push_back(std::move(url));
+                if (seen.size() > 32)
+                    invalid_metadata("announce-list", "too many trackers");
+            }
+            if (!urls.empty())
+                tracker_tiers.push_back(std::move(urls));
+        }
+    }
+    if (tracker_tiers.empty()) {
+        if (const auto found = dict.find("announce"); found != dict.end())
+            tracker_tiers.push_back({tracker_url(found->second)});
+    }
+    if (tracker_tiers.empty() && private_torrent)
+        invalid_metadata("announce", "private torrent requires a tracker");
+    if (!tracker_tiers.empty())
+        announce_url = tracker_tiers.front().front();
 
     info.name = path_component(required(metadata, "name"), "name");
     info.piece_length = unsigned_integer(required(metadata, "piece length"), "piece length");
@@ -707,9 +794,16 @@ uint64_t TorrentState::verified_bytes() const {
 }
 
 Peer Peer::from_endpoint(const asio::ip::tcp::endpoint &ep) {
-    Peer p;
-    auto addr = ep.address().to_v4().to_bytes(); // std::array<uint8_t,4>
-    std::memcpy(p.ip, addr.data(), 4);
+    Peer p{};
+    auto address = ep.address();
+    if (address.is_v6() && address.to_v6().is_v4_mapped())
+        address = asio::ip::make_address_v4(asio::ip::v4_mapped, address.to_v6());
+    if (address.is_v6()) {
+        p.ipv6 = address.to_v6();
+    } else {
+        const auto bytes = address.to_v4().to_bytes();
+        std::copy(bytes.begin(), bytes.end(), p.ip);
+    }
     p.port = ep.port();
     return p;
 }

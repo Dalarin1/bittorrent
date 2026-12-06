@@ -10,7 +10,9 @@ constexpr std::string_view help =
     "  -t, --torrent FILE       BitTorrent v1 metadata (required)\n"
     "  -f, --folder DIRECTORY   Download directory (default: current directory)\n"
     "      --state-dir DIR      State directory (default: current directory)\n"
-    "      --listen IPv4:PORT   Listen address (default: 0.0.0.0:6888; 0 chooses a port)\n"
+    "      --listen ADDRESS:PORT Listen address (default: 0.0.0.0:6888; 0 chooses a port)\n"
+    "      --no-dht             Disable DHT discovery\n"
+    "      --dht-bootstrap HOST:PORT  Override DHT bootstrap (repeatable)\n"
     "      --no-seed            Exit after the download is verified\n"
     "      --reuse-files        Check existing files for reusable pieces\n"
     "      --legacy-layout      Use the old flat multi-file layout\n"
@@ -18,13 +20,16 @@ constexpr std::string_view help =
     "  -h, --help               Show this help\n";
 
 tcp::endpoint parse_listen(std::string_view endpoint) {
-    const auto colon = endpoint.find(':');
+    const auto colon = endpoint.rfind(':');
     if (colon == std::string_view::npos)
-        throw std::runtime_error("--listen expects IPv4:PORT");
+        throw std::runtime_error("--listen expects IPv4:PORT or [IPv6]:PORT");
+    auto host = endpoint.substr(0, colon);
+    if (host.size() >= 2 && host.front() == '[' && host.back() == ']')
+        host = host.substr(1, host.size() - 2);
     asio::error_code error;
-    const auto address = asio::ip::make_address_v4(endpoint.substr(0, colon), error);
+    const auto address = asio::ip::make_address(host, error);
     if (error)
-        throw std::runtime_error("Invalid IPv4 listen address");
+        throw std::runtime_error("Invalid listen address");
     uint16_t port = 0;
     const auto end = endpoint.data() + endpoint.size();
     const auto result = std::from_chars(endpoint.data() + colon + 1, end, port);
@@ -41,6 +46,8 @@ int main(int argc, char **argv) {
     try {
         tcp::endpoint listen(tcp::v4(), 6888);
         bool seed = true;
+        bool dht = true;
+        std::vector<std::string> bootstrap;
         StorageOptions storage;
         fs::path torrent;
         auto destination = fs::current_path();
@@ -57,6 +64,18 @@ int main(int argc, char **argv) {
                 return 0;
             } else if (arg == "-d" || arg == "--debug") {
                 spdlog::set_level(spdlog::level::debug);
+            } else if (arg == "--no-dht") {
+                dht = false;
+            } else if (arg == "--dht-bootstrap") {
+                const std::string seed = value();
+                const auto url = parse_url("udp://" + seed);
+                uint16_t port = 0;
+                const auto result = std::from_chars(url.port.data(), url.port.data() + url.port.size(), port);
+                if (url.host.empty() || result.ec != std::errc{} ||
+                    result.ptr != url.port.data() + url.port.size() || port == 0 || url.path != "/" ||
+                    bootstrap.size() >= 16)
+                    throw std::runtime_error("Invalid DHT bootstrap address or too many addresses");
+                bootstrap.push_back(seed);
             } else if (arg == "--no-seed") {
                 seed = false;
             } else if (arg == "--reuse-files") {
@@ -82,7 +101,7 @@ int main(int argc, char **argv) {
             throw std::runtime_error("--torrent is required. See --help.");
 
         Torrent metadata(torrent);
-        App app(metadata, destination, storage, listen, seed);
+        App app(metadata, destination, storage, listen, seed, dht, std::move(bootstrap));
         return app.run();
     } catch (const std::exception &error) {
         spdlog::error("{}", error.what());

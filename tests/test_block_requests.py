@@ -132,8 +132,6 @@ def failover_test(mode):
         first.sendall(msg(1))
         expected = download.requests
         assert [request(first) for _ in expected] == expected
-        second.sendall(msg(1))
-
         if mode == "bad_hash":
             first.sendall(download.piece(expected[0], b"x" * BLOCK))
             for item in expected[1:]:
@@ -155,6 +153,7 @@ def failover_test(mode):
                     time.sleep(4)
 
         assert wait_log(download.directory, marker, 20 if mode == "timeout" else 8), read_log(download.directory)
+        second.sendall(msg(1))
         assert [request(second) for _ in expected] == expected
         for item in reversed(expected):
             second.sendall(download.piece(item))

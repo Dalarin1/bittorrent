@@ -37,12 +37,7 @@ std::string urldecode(const std::string &url) {
 }
 
 std::string get_url_hostname(const std::string &url) {
-    size_t scheme_end = url.find("://");
-    size_t host_start = (scheme_end == std::string::npos) ? 0 : scheme_end + 3;
-    size_t host_end = url.find_first_of(":/?#", host_start);
-    if (host_end == std::string::npos)
-        host_end = url.size();
-    return url.substr(host_start, host_end - host_start);
+    return parse_url(url).host;
 }
 
 std::string get_url_path(const std::string &url) {
@@ -61,26 +56,36 @@ URL parse_url(const std::string &url) {
         res.protocol = "";
         pos = 0;
     }
-    host_end = url.find_first_of("/?:#", pos);
-    if (host_end == std::string::npos) {
-        res.host = url.substr(pos);
+    if (pos == url.size())
+        return res;
+    size_t p;
+    if (url[pos] == '[') {
+        host_end = url.find(']', pos + 1);
+        if (host_end == std::string::npos)
+            return res;
+        res.host = url.substr(pos + 1, host_end - pos - 1);
+        p = host_end + 1;
+    } else {
+        p = url.find_first_of(":/?#", pos);
+        if (p == std::string::npos)
+            p = url.size();
+        res.host = url.substr(pos, p - pos);
+    }
+    if (p < url.size() && url[p] == ':') {
+        size_t end = url.find_first_of("/?#", p + 1);
+        if (end == std::string::npos)
+            end = url.size();
+        res.port = url.substr(p + 1, end - p - 1);
+        p = end;
+    }
+    if (p < url.size() && url[p] != '/' && url[p] != '?' && url[p] != '#')
+        return {};
+    if (p == url.size()) {
         res.path = "/";
         return res;
     }
-    res.host = url.substr(pos, host_end - pos);
-    size_t p = host_end;
-    if (url[p] == ':') { // порт: http://host:2710/announce
-        size_t port_end = url.find_first_of("/?#", p + 1);
-        res.port = url.substr(
-            p + 1, port_end == std::string::npos ? std::string::npos : port_end - (p + 1));
-        if (port_end == std::string::npos) {
-            res.path = "/";
-            return res;
-        }
-        p = port_end;
-    }
-    res.path = url.substr(p);
-    if (res.path[0] != '/') // "http://host?x=1" -> "/?x=1"
+    res.path = url.substr(p, url.find('#', p) - p);
+    if (res.path.empty() || res.path[0] != '/') // "http://host?x=1" -> "/?x=1"
         res.path.insert(0, "/");
     return res;
 }

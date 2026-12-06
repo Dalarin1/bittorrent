@@ -41,6 +41,9 @@ struct Torrent {
     std::string info_hash;            // 40 hex char string (SHA1 hash of _info_ value)
     std::array<uint8_t, 20> info_hash_raw; // 20 bytes
     std::string announce_url;
+    std::vector<std::vector<std::string>> tracker_tiers;
+    bool private_torrent = false;
+    std::vector<std::string> dht_nodes;
     size_t total_length; // total length of all files in bytes
     struct Info {
         std::string name;                // Name to save the file/directory as.
@@ -61,6 +64,8 @@ struct PieceStatus {
     // Соединение (PeerConn*), которое сейчас качает этот кусок. Нужно, чтобы блоки
     // от других пиров / запоздавшие блоки не мешались в чужой буфер.
     const void *owner = nullptr;
+    const void *duplicate_owner = nullptr;
+    std::vector<bool> received_blocks;
     std::vector<uint8_t> buffer;
     uint32_t downloaded = 0;
     uint32_t total_size = 0;
@@ -145,6 +150,7 @@ struct TorrentState {
 
     std::mutex pieces_mutex;
     std::deque<PieceStatus> pieces;
+    std::vector<uint16_t> availability;
 
     std::set<std::unique_ptr<TorFile>, TorFileOffsetComparer> torfiles;
 
@@ -222,11 +228,15 @@ struct Message {
 struct Peer {
     uint8_t ip[4];
     uint16_t port;
+    std::optional<asio::ip::address_v6> ipv6;
 
     auto ntohl_ip() const {
         uint32_t ip_net;
         std::memcpy(&ip_net, ip, 4);
         return ntohl(ip_net);
+    }
+    asio::ip::tcp::endpoint endpoint() const {
+        return {ipv6 ? asio::ip::address(*ipv6) : asio::ip::address_v4(ntohl_ip()), port};
     }
     std::string ip_str() const;
     std::string port_str() const;
@@ -247,18 +257,11 @@ struct PeerComparer {
     using is_transparent = void;
 
     bool operator()(const Peer &a, const Peer &b) const {
-        uint32_t ia;
-        std::memcpy(&ia, a.ip, 4);
-
-        uint32_t ib;
-        std::memcpy(&ib, b.ip, 4);
-        if (ia != ib)
-            return ia < ib;
-        return a.port < b.port;
+        return a.endpoint() < b.endpoint();
     }
 };
 
-std::vector<Peer> parse_peers(const std::string &peers_binary);
+std::vector<Peer> parse_peers(const std::string &peers_binary, bool ipv6 = false);
 
 void print_torrent(const Torrent &torrent);
 

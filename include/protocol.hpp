@@ -50,7 +50,9 @@ struct AsyncHttpConn {
         // Раньше порт из URL игнорировался: трекеры на нестандартных портах
         // (http://host:2710/announce) вообще не работали.
         port = url.port.empty() ? default_port : url.port;
-        host_header = port == default_port ? host : host + ":" + port;
+        host_header = host.find(':') == std::string::npos ? host : "[" + host + "]";
+        if (port != default_port)
+            host_header += ":" + port;
     }
     awaitable<response> async_get(
         std::string path, std::chrono::seconds timeout = std::chrono::seconds(20));

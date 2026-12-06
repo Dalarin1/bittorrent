@@ -7,7 +7,7 @@
 #include "torrent.hpp"
 #include "boss.hpp"
 #include "sender.hpp"
-#include "dht-slop.hpp"
+#include "dht_client.hpp"
 
 namespace fs = std::filesystem;
 
@@ -30,13 +30,15 @@ struct App {
     asio::steady_timer shutdown_deadline{ctx};
     asio::cancellation_signal download_cancel;
     std::optional<Listener> listener;
-    std::optional<DHTClient> dht_client;
+    std::optional<DhtClient> dht_client;
+    std::vector<std::string> dht_bootstrap;
     bool stopping = false;
     bool interrupted = false;
     int result = 0;
 
     App(const Torrent &torrent, const fs::path &destination, StorageOptions options,
-        tcp::endpoint endpoint, bool seed) {
+        tcp::endpoint endpoint, bool seed, bool dht_enabled, std::vector<std::string> bootstrap)
+        : dht_bootstrap(std::move(bootstrap)) {
         // Prepare storage before opening any sockets.
         session.emplace(ctx, torrent, destination, options);
         auto &downloader = session->downloader;
@@ -50,8 +52,20 @@ struct App {
                 return true;
             });
         downloader.port = listener->listening ? listener->bound_port : 0;
+        if (!dht_enabled || torrent.private_torrent)
+            return;
+        if (dht_bootstrap.empty())
+            dht_bootstrap = torrent.dht_nodes;
+        if (dht_bootstrap.empty()) {
+            if (endpoint.address().is_loopback())
+                return;
+            dht_bootstrap = {"router.bittorrent.com:6881", "router.utorrent.com:6881",
+                             "dht.transmissionbt.com:6881"};
+        }
         try {
-            dht_client.emplace(ctx, udp::endpoint(endpoint.address(), endpoint.port() ? 6881 : 0));
+            const auto address = endpoint.address().is_v4()
+                ? endpoint.address().to_v4() : asio::ip::address_v4::any();
+            dht_client.emplace(ctx, DhtClient::Udp::endpoint(address, endpoint.port() ? 6881 : 0));
         } catch (const std::exception &error) {
             spdlog::warn("DHT unavailable: {}", error.what());
         }
@@ -63,6 +77,17 @@ struct App {
             if (report_failure(error))
                 request_stop();
         });
+        if (dht_client && (session->downloader.seed_after_complete || !session->torrent_state.is_done())) {
+            const auto &hash = session->torrent_state.torrent.info_hash_raw;
+            asio::co_spawn(ctx, dht_client->run(std::string(hash.begin(), hash.end()),
+                session->downloader.port, dht_bootstrap, [this](std::vector<Peer> peers) {
+                    if (!stopping)
+                        session->downloader.add_discovered_peers(std::move(peers));
+                }), [this](std::exception_ptr error) {
+                    if (error && !stopping)
+                        spdlog::warn("DHT discovery failed");
+                });
+        }
         asio::co_spawn(ctx, run_session(),
             asio::bind_cancellation_slot(download_cancel.slot(), [this](std::exception_ptr error) {
                 report_failure(error);
@@ -84,20 +109,8 @@ struct App {
 
   private:
     awaitable<void> run_session() {
-        if (stopping)
-            co_return;
-        auto &downloader = session->downloader;
-        if (dht_client) {
-            try {
-                downloader.add_peers(
-                    co_await dht_client->find_peers(session->torrent_state.torrent.info_hash_raw));
-            } catch (const std::exception &error) {
-                if (!stopping)
-                    spdlog::warn("DHT peer lookup failed: {}", error.what());
-            }
-        }
         if (!stopping)
-            co_await downloader.run();
+            co_await session->downloader.run();
     }
 
     bool report_failure(std::exception_ptr error) {

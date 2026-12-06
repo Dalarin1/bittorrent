@@ -44,3 +44,11 @@ ctest --test-dir build/sanitizers --output-on-failure -R 'bittorrent\.(storage_t
 ```sh
 SHITTER_BIN=./build/main python3 -B tests/test_libtorrent.py
 ```
+
+
+## DHT, трекеры и выбор кусков
+
+`ctest --test-dir build -R bittorrent.p2 --output-on-failure` проверяет поиск через
+локальные DHT-узлы при зависшем HTTP-трекере, фактический порт объявления и
+отключение DHT для private torrent. Также проверяются резервные трекеры, UDP
+по IPv4 и IPv6, `peers6`, выбор редкого куска и отмена дублей в endgame.

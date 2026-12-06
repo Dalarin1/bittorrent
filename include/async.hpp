@@ -43,6 +43,7 @@ struct PeerHooks {
     std::function<void(PeerConn &)> on_open;      // handshake прошёл
     std::function<void(PeerConn &)> on_close;     // соединение закрылось (после on_open)
     std::function<void(PeerConn &)> on_interest;  // peer_interested изменился
+    std::function<void(PeerConn &, uint32_t, uint32_t, uint32_t)> on_block;
     std::function<void(PeerConn &, uint32_t)> on_piece_done; // кусок скачан и проверен
 };
 
@@ -114,6 +115,7 @@ struct PeerConn {
     void set_choking(bool choke);
     /// Убрать из очереди ещё не отправленный блок (Cancel от пира)
     void cancel_queued(uint32_t index, uint32_t begin, uint32_t length);
+    void cancel_download(uint32_t index, uint32_t begin, uint32_t length);
 
     /// true, если пир уже имеет все куски торрента
     bool peer_is_seed() const;

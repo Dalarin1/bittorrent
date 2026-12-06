@@ -17,6 +17,8 @@ Listener::Listener(asio::io_context &ioc, tcp::endpoint ep, Dispatcher d)
         // На Windows SO_REUSEADDR позволяет второму процессу занять тот же порт.
         acceptor.set_option(tcp::acceptor::reuse_address(true));
 #endif
+        if (ep.address().is_v6())
+            acceptor.set_option(asio::ip::v6_only(!ep.address().is_unspecified()));
         acceptor.bind(ep);
         acceptor.listen();
         bound_port = acceptor.local_endpoint().port();

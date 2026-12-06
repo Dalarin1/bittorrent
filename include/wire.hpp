@@ -46,6 +46,12 @@ inline std::string request(uint32_t index, uint32_t begin, uint32_t length) {
     return s;
 }
 
+inline std::string cancel(uint32_t index, uint32_t begin, uint32_t length) {
+    auto packet = request(index, begin, length);
+    packet[4] = static_cast<char>(MessageType::Cancel);
+    return packet;
+}
+
 inline std::string piece(uint32_t index, uint32_t begin, const uint8_t *data,
                          size_t len) {
     std::string s;

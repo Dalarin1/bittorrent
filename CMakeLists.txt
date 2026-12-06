@@ -11,9 +11,11 @@ option(BITTORRENT_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanit
 add_library(client_core STATIC
     include/async.cpp
     include/bencode.cpp
+    include/dht_client.cpp
     include/protocol.cpp
     include/sender.cpp
     include/torrent.cpp
+    include/udp_tracker.cpp
 )
 target_include_directories(client_core PUBLIC "${PROJECT_SOURCE_DIR}/include")
 target_compile_definitions(client_core PUBLIC ASIO_STANDALONE)
@@ -41,6 +43,13 @@ if(BUILD_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     foreach(target IN ITEMS storage_test test_state_files test_http race_test)
         add_executable(${target} "tests/${target}.cpp")
         target_link_libraries(${target} PRIVATE client_core)
+    endforeach()
+
+    foreach(scenario IN ITEMS dht trackers selection)
+        add_test(NAME bittorrent.p2.${scenario}
+            COMMAND "${CMAKE_COMMAND}" -E env "SHITTER_BIN=$<TARGET_FILE:main>"
+                "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/test_p2.py" "${scenario}")
+        set_tests_properties(bittorrent.p2.${scenario} PROPERTIES TIMEOUT 35)
     endforeach()
 
     add_test(NAME bittorrent.integration

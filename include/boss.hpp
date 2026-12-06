@@ -9,8 +9,10 @@
 #include <algorithm>
 #include <chrono>
 #include "torrent.hpp"
+#include "udp_tracker.hpp"
 #include "async.hpp"
 #include "defer.hpp"
+#include "race.hpp"
 
 // Один рабочий поток. При нескольких потоках ctx.run() без strand'ов все
 // std::set / std::list / состояния кусков (connected_peers, peer_list, peer_handles,
@@ -27,8 +29,13 @@ struct PeerHandle {
 struct Downloader {
     TorrentState &ts;
     asio::io_context &ctx;
-    std::string announce_path;
-    AsyncHttpConn async_http_tracker_conn;
+    struct Tracker {
+        std::string url;
+        bool started = false;
+    };
+    std::vector<std::vector<Tracker>> trackers;
+    std::string active_tracker;
+    uint32_t tracker_key = std::random_device{}();
     struct Candidate {
         std::chrono::steady_clock::time_point seen;
         std::chrono::steady_clock::time_point retry{};
@@ -66,8 +73,14 @@ struct Downloader {
     static constexpr size_t UNCHOKE_SLOTS = 4;
 
     Downloader(TorrentState &_ts, asio::io_context &_ctx)
-        : ts(_ts), ctx(_ctx), announce_path(get_url_path(ts.torrent.announce_url)),
-          async_http_tracker_conn(_ctx, parse_url(ts.torrent.announce_url)) {}
+        : ts(_ts), ctx(_ctx) {
+        for (const auto &tier : ts.torrent.tracker_tiers) {
+            auto &targets = trackers.emplace_back();
+            for (const auto &url : tier)
+                targets.push_back({url});
+            std::shuffle(targets.begin(), targets.end(), rng);
+        }
+    }
 
     awaitable<void> run() {
         if (ts.is_done()) {
@@ -94,11 +107,12 @@ struct Downloader {
                 next_announce = now;
                 completion_scheduled = true;
             }
-            if (now >= next_announce) {
+            if (trackers.empty() && completed && !seed_after_complete)
+                break;
+            if (!trackers.empty() && now >= next_announce) {
                 const std::string event = !started ? "started" : completed ? "completed" : "";
                 try {
-                    const auto response = co_await async_send_request(event);
-                    apply_tracker_response(parse_tracker_response(response));
+                    co_await announce(event);
                     tracker_failures = 0;
                     next_announce = std::chrono::steady_clock::now() +
                         std::chrono::seconds(event == "started" && completed ? 0 : interval);
@@ -165,11 +179,8 @@ struct Downloader {
             co_await drain.async_wait(asio::use_awaitable);
         }
         const bool saved = co_await ts.save_async();
-        if (started) {
-            const auto response = co_await async_send_request("stopped", std::chrono::seconds(2));
-            if (!response.success && response.status_code != 0)
-                spdlog::warn("Tracker refused stopped announce (HTTP {})", response.status_code);
-        }
+        if (started && !(co_await race::with_timeout(stop_trackers(), std::chrono::seconds(2))))
+            spdlog::warn("Tracker request timed out");
         co_return saved;
     }
 
@@ -213,6 +224,11 @@ struct Downloader {
                 optimistic = nullptr;
         };
         h.on_interest = [this](PeerConn &c) { on_peer_interest(c); };
+        h.on_block = [this](PeerConn &source, uint32_t index, uint32_t begin, uint32_t length) {
+            for (auto *peer : conns)
+                if (peer != &source)
+                    peer->cancel_download(index, begin, length);
+        };
         h.on_piece_done = [this](PeerConn &, uint32_t index) { broadcast_have(index); };
         return h;
     }
@@ -287,30 +303,105 @@ struct Downloader {
         choke_rounds++;
     }
 
-    awaitable<AsyncHttpConn::response> async_send_request(
-        std::string event = "", std::chrono::seconds timeout = std::chrono::seconds(20)) {
-        spdlog::debug("CALL async_send_request");
-        // clang-format off
-        // announce-URL может уже содержать query (rutracker: "/ann?magnet" или
-        // "/ann?uk=PASSKEY") -- тогда параметры надо добавлять через '&', а не '?'
-        const char *sep = announce_path.find('?') == std::string::npos ? "?" : "&";
-        std::string path =
-            announce_path + sep +
+    void add_discovered_peers(std::vector<Peer> peers) {
+        if (!stop_requested && !ts.torrent.private_torrent) {
+            add_peers(std::move(peers));
+            spawn_new_peers();
+        }
+    }
+
+    awaitable<BencodeVal> send_announce(const Tracker &tracker, std::string event,
+                                       std::chrono::seconds timeout) {
+        const auto url = parse_url(tracker.url);
+        if (url.protocol == "udp")
+            co_return co_await udp_announce(ctx, url, ts, port, std::move(event), tracker_key, timeout);
+
+        // A tracker URL may already contain a query, including private credentials.
+        const char *separator = url.path.find('?') == std::string::npos ? "?" : "&";
+        std::string path = url.path + separator +
             "info_hash=" + ts.torrent.urlencoded_info_hash +
-            "&peer_id=" + ts.client_id + 
-            "&port=" + std::to_string(port) + 
+            "&peer_id=" + ts.client_id +
+            "&port=" + std::to_string(port) +
             "&uploaded=" + std::to_string(ts.uploaded_bytes.load()) +
             "&downloaded=" + std::to_string(ts.received_bytes.load()) +
             "&left=" + std::to_string(ts.torrent.total_length - ts.verified_bytes()) +
             "&compact=1" + (event.empty() ? "" : "&event=" + event);
-        // clang-format on
-        co_return co_await async_http_tracker_conn.async_get(path, timeout);
+        AsyncHttpConn connection(ctx, url);
+        co_return parse_tracker_response(co_await connection.async_get(std::move(path), timeout));
+    }
+
+    awaitable<void> stop_trackers() {
+        for (auto &tier : trackers) {
+            for (auto &tracker : tier) {
+                if (!tracker.started || (ts.torrent.private_torrent && tracker.url != active_tracker))
+                    continue;
+                try {
+                    co_await send_announce(tracker, "stopped", std::chrono::seconds(2));
+                } catch (const std::exception &error) {
+                    spdlog::debug("Tracker stopped announce failed: {}", error.what());
+                }
+            }
+        }
+    }
+
+    awaitable<void> announce_to(Tracker &tracker, const std::string &event) {
+        if (ts.torrent.private_torrent && !active_tracker.empty() && tracker.url != active_tracker) {
+            for (auto &handle : peer_handles)
+                if (!handle.finished)
+                    handle.cancel.emit(asio::cancellation_type::terminal);
+            peer_list.clear();
+            active_tracker.clear();
+        }
+        auto response = co_await send_announce(tracker, tracker.started ? event : "started",
+                                               std::chrono::seconds(3));
+        apply_tracker_response(response);
+        active_tracker = tracker.url;
+        if (!tracker.started) {
+            tracker.started = true;
+            if (event == "completed")
+                apply_tracker_response(co_await send_announce(tracker, event, std::chrono::seconds(3)));
+        }
+    }
+
+    awaitable<void> announce(std::string event) {
+        std::string failure = "No tracker available";
+        const auto previous = active_tracker;
+        if (ts.torrent.private_torrent && !previous.empty()) {
+            for (auto &tier : trackers) {
+                const auto tracker = std::find_if(tier.begin(), tier.end(),
+                    [&](const Tracker &target) { return target.url == previous; });
+                if (tracker != tier.end()) {
+                    try {
+                        co_await announce_to(*tracker, event);
+                        co_return;
+                    } catch (const std::exception &error) {
+                        failure = error.what();
+                    }
+                    break;
+                }
+            }
+        }
+        for (auto &tier : trackers) {
+            for (auto tracker = tier.begin(); tracker != tier.end() && !stop_requested; ++tracker) {
+                if (ts.torrent.private_torrent && tracker->url == previous)
+                    continue;
+                try {
+                    co_await announce_to(*tracker, event);
+                    std::rotate(tier.begin(), tracker, std::next(tracker));
+                    co_return;
+                } catch (const std::exception &error) {
+                    failure = error.what();
+                }
+            }
+        }
+        throw std::runtime_error(failure);
     }
 
     void add_peers(std::vector<Peer> peers) {
         const auto now = std::chrono::steady_clock::now();
         for (const auto &peer : peers) {
-            if (peer.port == 0)
+            const auto address = peer.endpoint().address();
+            if (peer.port == 0 || address.is_unspecified() || address.is_multicast())
                 continue;
             if (auto existing = peer_list.find(peer); existing != peer_list.end()) {
                 existing->second.seen = now;
@@ -359,12 +450,34 @@ struct Downloader {
                 throw std::runtime_error("Invalid tracker interval");
             new_interval = static_cast<int>(std::min<int64_t>(found->second.get_int(), 86400));
         }
-        // peers may be absent, for example when the response only carries peers6.
-        if (const auto found = dict.find("peers"); found != dict.end()) {
-            const auto &peers = found->second.get_str();
-            if (peers.size() % 6 != 0)
-                throw std::runtime_error("Invalid compact peer list");
-            add_peers(parse_peers(peers.substr(0, MAX_CANDIDATES * 6)));
+        for (const bool ipv6 : {false, true}) {
+            if (const auto found = dict.find(ipv6 ? "peers6" : "peers"); found != dict.end()) {
+                if (!ipv6 && found->second.is_list()) {
+                    std::vector<Peer> peers;
+                    for (const auto &entry : found->second.get_list()) {
+                        const auto *peer = entry.get_if_dict();
+                        if (!peer || !peer->contains("ip") || !peer->contains("port"))
+                            continue;
+                        const auto *ip = peer->at("ip").get_if_str();
+                        const auto *port = peer->at("port").get_if_int();
+                        if (!ip || !port || *port <= 0 || *port > 65535)
+                            continue;
+                        asio::error_code error;
+                        const auto address = asio::ip::make_address(*ip, error);
+                        if (!error)
+                            peers.push_back(Peer::from_endpoint({address, static_cast<uint16_t>(*port)}));
+                        if (peers.size() == MAX_CANDIDATES)
+                            break;
+                    }
+                    add_peers(std::move(peers));
+                } else {
+                    const auto &peers = found->second.get_str();
+                    const size_t width = ipv6 ? 18 : 6;
+                    if (peers.size() % width != 0)
+                        throw std::runtime_error("Invalid compact peer list");
+                    add_peers(parse_peers(peers.substr(0, MAX_CANDIDATES * width), ipv6));
+                }
+            }
         }
         interval = new_interval;
     }
@@ -429,9 +542,11 @@ struct Downloader {
                     // Освобождаем слот: раньше пир оставался в connected_peers
                     // навсегда и больше никогда не переподключался.
                     const auto t = std::chrono::steady_clock::now();
-                    auto &candidate = peer_list.at(peer);
-                    candidate.failures = useful ? 0 : std::min(candidate.failures + 1, 5u);
-                    candidate.retry = t + std::min(delay * (1u << candidate.failures), 15min + 0s);
+                    if (const auto entry = peer_list.find(peer); entry != peer_list.end()) {
+                        auto &candidate = entry->second;
+                        candidate.failures = useful ? 0 : std::min(candidate.failures + 1, 5u);
+                        candidate.retry = t + std::min(delay * (1u << candidate.failures), 15min + 0s);
+                    }
                 },
                 asio::bind_cancellation_slot(handle.cancel.slot(),
                     [this, peer, &handle](std::exception_ptr error) {
