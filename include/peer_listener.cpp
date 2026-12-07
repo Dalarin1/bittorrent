@@ -8,8 +8,9 @@ static constexpr auto INCOMING_HANDSHAKE_TIMEOUT = 15s;
 // можно копить бесконечно.
 static constexpr size_t MAX_PENDING_HANDSHAKES = 100;
 
-Listener::Listener(asio::io_context &ioc, tcp::endpoint ep, Dispatcher d)
-    : ctx(ioc), acceptor(ioc), dispatch(std::move(d)) {
+Listener::Listener(asio::io_context &ioc, tcp::endpoint ep, Dispatcher d,
+                   std::string hash, PeerEncryption policy)
+    : ctx(ioc), acceptor(ioc), dispatch(std::move(d)), info_hash(std::move(hash)), encryption(policy) {
     bound_port = ep.port();
     try {
         acceptor.open(ep.protocol());
@@ -41,7 +42,7 @@ awaitable<void> Listener::run() {
             tcp::socket sock = co_await acceptor.async_accept(asio::use_awaitable);
             if (!listening || pending.size() >= MAX_PENDING_HANDSHAKES)
                 continue;
-            const auto entry = pending.emplace(pending.end(), std::move(sock));
+            const auto entry = pending.emplace(pending.end(), AsyncConn::from_socket(std::move(sock)));
             asio::co_spawn(ctx, handle(*entry), [this, entry](std::exception_ptr error) {
                 pending.erase(entry);
                 if (error)
@@ -66,31 +67,43 @@ void Listener::stop() {
     listening = false;
     asio::error_code error;
     acceptor.close(error);
-    for (auto &socket : pending)
-        socket.close(error);
+    for (auto &conn : pending)
+        conn.sock.close(error);
 }
 
-awaitable<void> Listener::handle(tcp::socket &sock) {
+awaitable<std::vector<uint8_t>> Listener::read_handshake(AsyncConn &conn) {
+    auto first = co_await conn.recv_exact(20);
+    if (wire::handshake_protocol_ok(first.data())) {
+        if (encryption == PeerEncryption::required)
+            throw std::runtime_error("Plaintext peer handshake rejected");
+        const auto tail = co_await conn.recv_exact(48);
+        first.insert(first.end(), tail.begin(), tail.end());
+        co_return first;
+    }
+    if (encryption == PeerEncryption::disabled)
+        throw std::runtime_error("Not a BitTorrent handshake");
+    co_await conn.accept_mse(info_hash, first, encryption);
+    co_return co_await conn.recv_exact(68);
+}
+
+awaitable<void> Listener::handle(AsyncConn &conn) {
     try {
+        auto &sock = conn.sock;
         Peer peer = Peer::from_endpoint(sock.remote_endpoint());
         sock.set_option(asio::ip::tcp::no_delay(true));
 
-        std::array<uint8_t, 68> hs;
-        const bool got = co_await race::with_timeout(
-            [](tcp::socket &socket, std::array<uint8_t, 68> &buffer) -> awaitable<void> {
-                co_await asio::async_read(socket, asio::buffer(buffer), asio::use_awaitable);
-            }(sock, hs),
-            INCOMING_HANDSHAKE_TIMEOUT);
-        if (!got) {
+        auto handshake = co_await race::with_timeout(read_handshake(conn), INCOMING_HANDSHAKE_TIMEOUT);
+        if (!handshake) {
             spdlog::debug("[{}] incoming: handshake timeout", peer.str());
             co_return;
         }
+        const auto &hs = *handshake;
         if (!wire::handshake_protocol_ok(hs.data())) {
             spdlog::debug("[{}] incoming: not a BitTorrent handshake", peer.str());
             co_return;
         }
         auto info_hash = wire::handshake_info_hash(hs.data());
-        if (!dispatch || !dispatch(info_hash, std::move(sock), peer,
+        if (!dispatch || !dispatch(info_hash, std::move(conn), peer,
                 std::string_view(reinterpret_cast<const char *>(hs.data() + 48), 20))) {
             spdlog::debug("[{}] incoming: unknown torrent", peer.str());
         }

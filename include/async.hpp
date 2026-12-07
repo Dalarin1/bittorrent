@@ -6,6 +6,7 @@
 #include "torrent.hpp"
 #include "wire.hpp"
 #include "asio.hpp"
+#include "peer_encryption.hpp"
 
 using tcp = asio::ip::tcp;
 using asio::awaitable;
@@ -14,7 +15,10 @@ using asio::awaitable;
 struct AsyncConn {
     tcp::socket sock;
 
-    static awaitable<AsyncConn> connect(asio::io_context &ctx, Peer peer);
+    static awaitable<AsyncConn> connect(asio::any_io_executor executor, Peer peer);
+    awaitable<void> start_mse(const std::string &hash, const std::string &initial, PeerEncryption policy);
+    awaitable<void> accept_mse(const std::string &hash, const std::vector<uint8_t> &first, PeerEncryption policy);
+    bool encrypted() const { return send_cipher.has_value(); }
     awaitable<void> send(const std::string &data);
     awaitable<std::vector<uint8_t>> recv_exact(uint64_t n);
     awaitable<void> recv_into(void *buf, uint64_t size);
@@ -25,7 +29,10 @@ struct AsyncConn {
     }
 
   private:
-    explicit AsyncConn(asio::io_context &ioc) : sock(ioc) {}
+    std::optional<MseCipher> send_cipher;
+    std::optional<MseCipher> receive_cipher;
+    std::vector<uint8_t> buffered;
+    size_t buffered_offset = 0;
     explicit AsyncConn(asio::any_io_executor ex) : sock(ex) {}
 };
 
@@ -53,6 +60,7 @@ struct PeerConn;
 /// Так PeerConn не знает про рой, а рой знает про все свои соединения:
 /// он рассылает Have и решает, кого unchoke'ить.
 struct PeerHooks {
+    PeerEncryption encryption = PeerEncryption::disabled;
     TransferRate *download_rate = nullptr;
     TransferRate *upload_rate = nullptr;
     std::function<void(PeerConn &)> on_open;      // handshake прошёл
@@ -117,7 +125,7 @@ struct PeerConn {
     static awaitable<std::shared_ptr<PeerConn>> connect(asio::io_context &ioc, Peer p,
                                                         TorrentState &ts, PeerHooks hooks);
     /// Входящее: принять уже подключённый сокет (handshake пира прочитан)
-    static std::shared_ptr<PeerConn> accepted(tcp::socket sock, Peer p, TorrentState &ts,
+    static std::shared_ptr<PeerConn> accepted(AsyncConn conn, Peer p, TorrentState &ts,
                                               PeerHooks hooks);
 
     /// Основной цикл. Возвращается / бросает исключение, когда соединение закончилось.
@@ -151,7 +159,8 @@ struct PeerConn {
     void release_current_piece();
     std::vector<BlockRequest>::iterator find_request(uint32_t begin);
     void push_out(Out o);
-    awaitable<bool> do_handshake();
+    awaitable<bool> do_handshake(bool encrypted = false);
+    awaitable<bool> establish_handshake();
     awaitable<std::optional<Message>> recv_message_timeout(std::chrono::seconds timeout);
     awaitable<void> reader();
     awaitable<void> writer();

@@ -29,8 +29,8 @@ static constexpr auto USELESS_AFTER = 60s;
 
 // ───────────────────────────── AsyncConn ─────────────────────────────
 
-awaitable<AsyncConn> AsyncConn::connect(asio::io_context &ctx, Peer peer) {
-    AsyncConn c(ctx);
+awaitable<AsyncConn> AsyncConn::connect(asio::any_io_executor executor, Peer peer) {
+    AsyncConn c(executor);
     const auto ep = peer.endpoint();
 
     // with_timeout пробрасывает ошибку подключения сразу (отказ, недоступна сеть), а не
@@ -50,37 +50,60 @@ awaitable<AsyncConn> AsyncConn::connect(asio::io_context &ctx, Peer peer) {
 }
 
 awaitable<void> AsyncConn::send(const std::string &data) {
-    co_await asio::async_write(sock, asio::buffer(data.data(), data.size()),
-                               asio::use_awaitable);
+    if (send_cipher) {
+        auto ciphertext = data;
+        send_cipher->apply(ciphertext.data(), ciphertext.size());
+        co_await asio::async_write(sock, asio::buffer(ciphertext), asio::use_awaitable);
+    } else {
+        co_await asio::async_write(sock, asio::buffer(data), asio::use_awaitable);
+    }
 }
 
 awaitable<std::vector<uint8_t>> AsyncConn::recv_exact(uint64_t n) {
     std::vector<uint8_t> buf(n);
-    co_await asio::async_read(sock, asio::buffer(buf.data(), n), asio::use_awaitable);
+    co_await recv_into(buf.data(), n);
     co_return buf;
 }
 
 awaitable<void> AsyncConn::recv_into(void *buf, uint64_t size) {
-    co_await asio::async_read(sock, asio::buffer(buf, size), asio::use_awaitable);
+    const auto copied = std::min<size_t>(size, buffered.size() - buffered_offset);
+    auto *destination = static_cast<uint8_t *>(buf);
+    if (copied != 0) {
+        std::copy_n(buffered.data() + buffered_offset, copied, destination);
+        buffered_offset += copied;
+        if (buffered_offset == buffered.size()) {
+            buffered.clear();
+            buffered_offset = 0;
+        }
+    }
+    if (copied == size)
+        co_return;
+    co_await asio::async_read(sock, asio::buffer(destination + copied, size - copied), asio::use_awaitable);
+    if (receive_cipher)
+        receive_cipher->apply(destination + copied, size - copied);
 }
 
 // ───────────────────────────── создание ─────────────────────────────
 
 awaitable<std::shared_ptr<PeerConn>> PeerConn::connect(asio::io_context &ioc, Peer p,
                                                        TorrentState &ts, PeerHooks hooks) {
-    AsyncConn c = co_await AsyncConn::connect(ioc, p);
+    AsyncConn c = co_await AsyncConn::connect(ioc.get_executor(), p);
     co_return std::make_shared<PeerConn>(p, std::move(c), ts, false, std::move(hooks));
 }
 
-std::shared_ptr<PeerConn> PeerConn::accepted(tcp::socket sock, Peer p, TorrentState &ts,
+std::shared_ptr<PeerConn> PeerConn::accepted(AsyncConn conn, Peer p, TorrentState &ts,
                                              PeerHooks hooks) {
-    return std::make_shared<PeerConn>(p, AsyncConn::from_socket(std::move(sock)), ts, true,
+    return std::make_shared<PeerConn>(p, std::move(conn), ts, true,
                                       std::move(hooks));
 }
 
-awaitable<bool> PeerConn::do_handshake() {
-    co_await conn.send(
-        wire::handshake(torrent_state.torrent.info_hash_raw, torrent_state.client_id));
+awaitable<bool> PeerConn::do_handshake(bool encrypted) {
+    const auto &hash = torrent_state.torrent.info_hash_raw;
+    const auto greeting = wire::handshake(hash, torrent_state.client_id);
+    if (encrypted)
+        co_await conn.start_mse(std::string(hash.begin(), hash.end()), greeting, hooks.encryption);
+    else
+        co_await conn.send(greeting);
 
     if (incoming) {
         // handshake пира уже прочитан и проверен Listener'ом (по нему он нашёл торрент)
@@ -95,6 +118,32 @@ awaitable<bool> PeerConn::do_handshake() {
     if (std::equal(resp.begin() + 48, resp.end(), torrent_state.client_id.begin()))
         co_return false;
     co_return true;
+}
+
+awaitable<bool> PeerConn::establish_handshake() {
+    if (incoming || hooks.encryption != PeerEncryption::allowed) {
+        const auto result = co_await race::with_timeout(
+            do_handshake(!incoming && hooks.encryption == PeerEncryption::required), HANDSHAKE_TIMEOUT);
+        co_return result.value_or(false);
+    }
+    try {
+        const auto result = co_await race::with_timeout(do_handshake(), HANDSHAKE_TIMEOUT);
+        if (result.value_or(false))
+            co_return true;
+    } catch (const asio::system_error &error) {
+        if (error.code() != asio::error::eof && error.code() != asio::error::connection_reset &&
+            error.code() != asio::error::broken_pipe)
+            throw;
+    }
+    const auto cancellation = co_await asio::this_coro::cancellation_state;
+    if (cancellation.cancelled() != asio::cancellation_type::none)
+        co_return false;
+    const auto executor = conn.sock.get_executor();
+    asio::error_code ignored;
+    conn.sock.close(ignored);
+    conn = co_await AsyncConn::connect(executor, peer);
+    const auto result = co_await race::with_timeout(do_handshake(true), HANDSHAKE_TIMEOUT);
+    co_return result.value_or(false);
 }
 
 awaitable<std::optional<Message>>
@@ -575,14 +624,14 @@ awaitable<void> PeerConn::run() {
     defer({ on_exit(); });
 
     {
-        auto hs = co_await race::with_timeout(do_handshake(), HANDSHAKE_TIMEOUT);
-        if (!hs || !*hs) {
+        if (!(co_await establish_handshake())) {
             spdlog::warn("[{}] Handshake failed or timed out", peer.str());
             co_return;
         }
     }
     handshook = true;
-    spdlog::info("[{}] Handshake OK ({})", peer.str(), incoming ? "incoming" : "outgoing");
+    spdlog::info("[{}] Handshake OK ({}){}", peer.str(), incoming ? "incoming" : "outgoing",
+                 conn.encrypted() ? " MSE/PE" : "");
 
     opened = true;
     opened_at = last_write = std::chrono::steady_clock::now();

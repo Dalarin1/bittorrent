@@ -13,6 +13,7 @@ add_library(client_core STATIC
     include/bencode.cpp
     include/dht_client.cpp
     include/protocol.cpp
+    include/peer_encryption.cpp
     include/peer_listener.cpp
     include/peer_wire.cpp
     include/tracker.cpp

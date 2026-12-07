@@ -13,21 +13,25 @@ struct Listener {
     /// Вызывается после успешного handshake. Должен вернуть true, если торрент
     /// найден и сокет принят; иначе соединение будет закрыто.
     using Dispatcher =
-        std::function<bool(const std::array<uint8_t, 20> &, tcp::socket &&, Peer, std::string_view)>;
+        std::function<bool(const std::array<uint8_t, 20> &, AsyncConn &&, Peer, std::string_view)>;
 
     asio::io_context &ctx;
     tcp::acceptor acceptor;
     Dispatcher dispatch;
     uint16_t bound_port = 0;
     bool listening = false;
-    std::list<tcp::socket> pending; // соединения, у которых handshake ещё не получен
+    std::list<AsyncConn> pending; // соединения, у которых handshake ещё не получен
 
-    Listener(asio::io_context &ioc, tcp::endpoint endpoint, Dispatcher d);
+    Listener(asio::io_context &ioc, tcp::endpoint endpoint, Dispatcher d,
+             std::string hash, PeerEncryption encryption);
     awaitable<void> run();
     void stop();
 
   private:
-    awaitable<void> handle(tcp::socket &sock);
+    std::string info_hash;
+    PeerEncryption encryption;
+    awaitable<std::vector<uint8_t>> read_handshake(AsyncConn &conn);
+    awaitable<void> handle(AsyncConn &conn);
 };
 
 #endif // INCLUDE_PEER_LISTENER_HPP_

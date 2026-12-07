@@ -15,6 +15,7 @@ constexpr std::string_view help =
     "      --max-outgoing N     Outgoing torrent peer slots (0-1024, default: 50)\n"
     "      --download-limit N  Torrent download limit in KiB/s (0 = unlimited, default)\n"
     "      --upload-limit N    Torrent upload limit in KiB/s (0 = unlimited, default)\n"
+    "      --encryption MODE   disabled (default), allowed, or required\n"
     "      --no-loopback        Skip outgoing loopback peer candidates\n"
     "      --no-dht             Disable DHT discovery\n"
     "      --dht-bootstrap HOST:PORT  Override DHT bootstrap (repeatable)\n"
@@ -117,6 +118,16 @@ int main(int argc, char **argv) {
             } else if (arg == "--log-backups") {
                 log_backups = parse_limit(arg, value(), 1, 32);
                 log_rotation_configured = true;
+            } else if (arg == "--encryption") {
+                const std::string_view mode = value();
+                if (mode == "disabled")
+                    peer_limits.encryption = PeerEncryption::disabled;
+                else if (mode == "allowed")
+                    peer_limits.encryption = PeerEncryption::allowed;
+                else if (mode == "required")
+                    peer_limits.encryption = PeerEncryption::required;
+                else
+                    throw std::runtime_error("--encryption expects disabled, allowed, or required");
             } else if (arg == "--no-loopback") {
                 no_loopback = true;
             } else if (arg == "--no-dht") {

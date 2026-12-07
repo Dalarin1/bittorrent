@@ -49,13 +49,13 @@ struct App {
         downloader.download_rate.bytes_per_second = peer_limits.download_bytes_per_second;
         downloader.upload_rate.bytes_per_second = peer_limits.upload_bytes_per_second;
         listener.emplace(ctx, endpoint,
-            [this](const std::array<uint8_t, 20> &hash, tcp::socket &&socket, Peer peer, std::string_view peer_id) {
+            [this](const std::array<uint8_t, 20> &hash, AsyncConn &&socket, Peer peer, std::string_view peer_id) {
                 if (stopping || session->torrent_state.torrent.info_hash_raw != hash ||
                     peer_id == session->torrent_state.client_id)
                     return false;
                 session->downloader.add_incoming(std::move(socket), peer);
                 return true;
-            });
+            }, std::string(torrent.info_hash_raw.begin(), torrent.info_hash_raw.end()), peer_limits.encryption);
         downloader.port = listener->listening ? listener->bound_port : 0;
         if (!dht_enabled || torrent.private_torrent)
             return;

@@ -27,6 +27,7 @@ struct PeerHandle {
 };
 
 struct PeerLimits {
+    PeerEncryption encryption = PeerEncryption::disabled;
     size_t total = 64;
     size_t outgoing = 50;
     uint64_t download_bytes_per_second = 0;
@@ -201,7 +202,7 @@ struct Downloader {
     void request_stop() { stop_requested = true; }
 
     /// Принять входящее соединение (handshake пира уже прочитан Listener'ом).
-    void add_incoming(tcp::socket sock, Peer peer) {
+    void add_incoming(AsyncConn conn, Peer peer) {
         if (stop_requested || active_connections >= peer_limits.total ||
             peer_handles.size() >= 2 * peer_limits.total) {
             return; // сокет закроется деструктором
@@ -210,7 +211,7 @@ struct Downloader {
         ++active_connections;
         asio::co_spawn(
             ctx,
-            [this, peer, s = std::move(sock)]() mutable -> awaitable<void> {
+            [this, peer, s = std::move(conn)]() mutable -> awaitable<void> {
                 try {
                     auto pc = PeerConn::accepted(std::move(s), peer, ts, make_hooks());
                     co_await pc->run();
@@ -231,6 +232,7 @@ struct Downloader {
 
     PeerHooks make_hooks(PeerSource source = PeerSource::incoming) {
         PeerHooks h;
+        h.encryption = peer_limits.encryption;
         if (download_rate.bytes_per_second != 0)
             h.download_rate = &download_rate;
         if (upload_rate.bytes_per_second != 0)
