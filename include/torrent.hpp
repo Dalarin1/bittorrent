@@ -160,8 +160,6 @@ struct TorrentState {
     PieceOrderer piece_orderer;
 
     TorrentState(const Torrent &t, fs::path dest_folder, StorageOptions options = {});
-    int next_missing_piece() const;
-    int next_missing_piece(const std::vector<bool> &peer_bitfield) const;
     /// Атомарно находит Missing-кусок, который есть у пира, и помечает его
     /// Downloading за `owner`. Возвращает индекс или -1.
     int claim_next_missing_piece(const std::vector<bool> &peer_bitfield, const void *owner);

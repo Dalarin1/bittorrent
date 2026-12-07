@@ -5,8 +5,8 @@
 #include <optional>
 #include <filesystem>
 #include "torrent.hpp"
-#include "boss.hpp"
-#include "sender.hpp"
+#include "downloader.hpp"
+#include "peer_listener.hpp"
 #include "dht_client.hpp"
 
 namespace fs = std::filesystem;

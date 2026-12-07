@@ -6,6 +6,8 @@
 #include <filesystem>
 #include <limits>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <system_error>
 #include <utility>
 #include <vector>
@@ -23,6 +25,10 @@
 namespace storage {
 
 namespace fs = std::filesystem;
+
+inline fs::path path_from_utf8(std::string_view text) {
+    return fs::path(std::u8string(text.begin(), text.end()));
+}
 
 // Check existing parents before creating any files. Missing parents are allowed
 // here and are created only after the whole torrent layout has passed validation.

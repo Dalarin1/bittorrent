@@ -1,4 +1,4 @@
-name: Linux build
+name: Build and test
 
 on: [push, pull_request]
 
@@ -25,3 +25,19 @@ jobs:
             cmake --build build --parallel 2
             ctest --test-dir build --output-on-failure
           fi
+
+  windows:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install OpenSSL
+        run: vcpkg install openssl:x64-windows
+      - name: Configure
+        run: cmake -S . -B build -A x64 "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake"
+      - name: Build
+        run: cmake --build build --config Release --parallel 2
+      - name: Test storage
+        run: ctest --test-dir build -C Release --output-on-failure

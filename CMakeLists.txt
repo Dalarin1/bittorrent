@@ -13,15 +13,22 @@ add_library(client_core STATIC
     include/bencode.cpp
     include/dht_client.cpp
     include/protocol.cpp
-    include/sender.cpp
+    include/peer_listener.cpp
+    include/peer_wire.cpp
+    include/tracker.cpp
     include/torrent.cpp
+    include/torrent_storage.cpp
     include/udp_tracker.cpp
 )
 target_include_directories(client_core PUBLIC "${PROJECT_SOURCE_DIR}/include")
 target_compile_definitions(client_core PUBLIC ASIO_STANDALONE)
 target_compile_features(client_core PUBLIC cxx_std_20)
 target_link_libraries(client_core PUBLIC OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
+if(MSVC)
+    target_compile_options(client_core PUBLIC /utf-8 /bigobj)
+endif()
 if(WIN32)
+    target_compile_definitions(client_core PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00 SPDLOG_WCHAR_FILENAMES)
     target_link_libraries(client_core PUBLIC ws2_32 mswsock)
 endif()
 
@@ -38,9 +45,24 @@ add_executable(main src/main.cpp)
 target_link_libraries(main PRIVATE client_core)
 
 include(CTest)
-if(BUILD_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+if(BUILD_TESTING AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
     find_package(Python3 REQUIRED COMPONENTS Interpreter)
-    foreach(target IN ITEMS storage_test test_state_files test_http race_test)
+    foreach(target IN ITEMS storage_test test_state_files)
+        add_executable(${target} "tests/${target}.cpp")
+        target_link_libraries(${target} PRIVATE client_core)
+    endforeach()
+
+    foreach(test IN ITEMS storage_test test_state_files)
+        add_test(NAME bittorrent.${test}
+            COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/run_fixture.py"
+                storage "$<TARGET_FILE:${test}>")
+        set_tests_properties(bittorrent.${test} PROPERTIES TIMEOUT 15)
+    endforeach()
+
+endif()
+
+if(BUILD_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    foreach(target IN ITEMS test_http race_test)
         add_executable(${target} "tests/${target}.cpp")
         target_link_libraries(${target} PRIVATE client_core)
     endforeach()
@@ -87,13 +109,6 @@ if(BUILD_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
 
     add_test(NAME bittorrent.race COMMAND race_test)
     set_tests_properties(bittorrent.race PROPERTIES TIMEOUT 5)
-
-    foreach(test IN ITEMS storage_test test_state_files)
-        add_test(NAME bittorrent.${test}
-            COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/run_fixture.py"
-                storage "$<TARGET_FILE:${test}>")
-        set_tests_properties(bittorrent.${test} PROPERTIES TIMEOUT 15)
-    endforeach()
 
     find_program(OPENSSL_TEST_EXECUTABLE openssl REQUIRED)
     foreach(mode IN ITEMS split length chunked short_length short_chunk conflicting long_header long_body

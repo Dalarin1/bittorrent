@@ -1,5 +1,5 @@
-#ifndef INCLUDE_SENDER_HPP_
-#define INCLUDE_SENDER_HPP_
+#ifndef INCLUDE_PEER_LISTENER_HPP_
+#define INCLUDE_PEER_LISTENER_HPP_
 #include <functional>
 #include <list>
 #include "async.hpp"
@@ -30,4 +30,4 @@ struct Listener {
     awaitable<void> handle(tcp::socket &sock);
 };
 
-#endif // INCLUDE_SENDER_HPP_
+#endif // INCLUDE_PEER_LISTENER_HPP_

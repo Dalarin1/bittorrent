@@ -1,7 +1,7 @@
 #ifndef INCLUDE_WIRE_HPP_
 #define INCLUDE_WIRE_HPP_
 // Формат сообщений BitTorrent peer wire protocol -- ОДНО место для сборки.
-// (Разбор входящих сообщений -- read_wire_message() в async.cpp.)
+// (Разбор входящих сообщений -- read_wire_message() в peer_wire.cpp.)
 // Раньше PeerConn2 и SeedConn собирали и разбирали сообщения каждый по-своему.
 #include <array>
 #include <string>

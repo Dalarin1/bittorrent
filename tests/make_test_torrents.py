@@ -13,3 +13,17 @@ def make(files, path):
     open(path,'wb').write(b({'announce':'http://localhost:2710/announce','info':info}))
 make([(10000,['a.bin']),(0,['empty.txt']),(30000,['b.bin'])],'good.torrent')
 make([(100,['..','evil.bin'])],'evil.torrent')
+
+# Valid metainfo with a sparse output fixture. Digests are placeholders because
+# this test checks storage offsets and never marks the pieces as verified.
+large_length = (1 << 32) + 37 + 20
+large_piece_length = 1 << 20
+large_piece_count = (large_length + large_piece_length - 1) // large_piece_length
+large_info = {
+    'name': 'данные.bin',
+    'length': large_length,
+    'piece length': large_piece_length,
+    'pieces': bytes(20 * large_piece_count),
+}
+with open('large.torrent', 'wb') as output:
+    output.write(b({'info': large_info}))

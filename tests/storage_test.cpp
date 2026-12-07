@@ -1,7 +1,11 @@
 #include "torrent.hpp"
 #include <csignal>
 #include <iostream>
+#ifdef _WIN32
+#include <winioctl.h>
+#else
 #include <sys/resource.h>
+#endif
 #define CHECK(c) do { if(!(c)) { std::cout << "FAIL: " #c "\n"; fails++; } else std::cout << "ok:   " #c "\n"; } while(0)
 static std::string slurp(const char* p){ std::ifstream f(p, std::ios::binary); return {std::istreambuf_iterator<char>(f), {}}; }
 int main() {
@@ -13,7 +17,11 @@ int main() {
     try {
         TorrentState second(t, "dest", {.reuse_existing = true});
     } catch (const fs::filesystem_error &e) {
+#ifdef _WIN32
+        locked = e.code().value() == ERROR_SHARING_VIOLATION;
+#else
         locked = e.code() == std::errc::resource_unavailable_try_again;
+#endif
     }
     CHECK(locked);
     std::vector<uint8_t> data(20); for (int i = 0; i < 20; i++) data[i] = 100 + i;
@@ -36,6 +44,7 @@ int main() {
     CHECK(!ts.write_range(39990, data.data(), data.size()));
     CHECK(slurp("dest/t/b.bin") == b);
 
+#ifndef _WIN32
     // Force pwrite to write only the first half, then return EFBIG.
     rlimit original{};
     if (getrlimit(RLIMIT_FSIZE, &original) != 0)
@@ -55,6 +64,7 @@ int main() {
     // External truncation must be reported as a short read, not success.
     fs::resize_file("dest/t/b.bin", 1);
     CHECK(!ts.read_range(10000, back.data(), back.size()));
+#endif
     // Reserve without allocating buffers, then verify both release paths.
     for (auto &piece : ts.pieces)
         piece.total_size = 64 * 1024 * 1024;
@@ -70,17 +80,22 @@ int main() {
     CHECK(ts.reserved_piece_bytes == 0);
     // A sparse file exercises offsets above 4 GiB without allocating 4 GiB of data.
     constexpr uint64_t large_offset = (uint64_t{1} << 32) + 37;
-    Torrent large("good.torrent");
-    large.info.files.clear();
-    large.info.name = "данные.bin";
-    large.info.length = large_offset + data.size();
-    large.total_length = large.info.length;
-    large.info.piece_length = 1024 * 1024;
-    large.info.pieces.resize((large.total_length + large.info.piece_length - 1) /
-                                 large.info.piece_length,
-                             std::string(20, '\0'));
+    Torrent large("large.torrent");
     {
-        TorrentState large_state(large, fs::path(u8"сохранение"));
+        const auto directory = fs::path(u8"сохранение");
+#ifdef _WIN32
+        fs::create_directory(directory);
+        {
+            const auto filename = directory / fs::path(u8"данные.bin");
+            storage::FileHandle file(CreateFileW(filename.c_str(), GENERIC_WRITE, 0, nullptr,
+                                                CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
+            DWORD returned = 0;
+            if (file.get() == INVALID_HANDLE_VALUE ||
+                !DeviceIoControl(file.get(), FSCTL_SET_SPARSE, nullptr, 0, nullptr, 0, &returned, nullptr))
+                throw std::runtime_error("Cannot create sparse test file");
+        }
+#endif
+        TorrentState large_state(large, directory, {.reuse_existing = true});
         CHECK(fs::file_size(fs::path(u8"сохранение") / fs::path(u8"данные.bin")) == large.info.length);
         CHECK(large_state.write_range(large_offset, data.data(), data.size()));
         CHECK(large_state.read_range(large_offset, back.data(), back.size()) && back == data);

@@ -1,7 +1,9 @@
 #include "torrent.hpp"
 #include <csignal>
 #include <iostream>
+#ifndef _WIN32
 #include <sys/resource.h>
+#endif
 
 namespace {
 
@@ -19,6 +21,7 @@ fs::path find_state(const Torrent &torrent, const fs::path &exclude = {}) {
     throw std::runtime_error("No scoped state file");
 }
 
+#ifndef _WIN32
 std::string read_bytes(const fs::path &path) {
     std::ifstream input(path, std::ios::binary);
     return {std::istreambuf_iterator<char>(input), {}};
@@ -40,6 +43,8 @@ void check_failed_save(const TorrentState &state, const fs::path &path) {
     for (const auto &entry : fs::directory_iterator(fs::current_path()))
         check(entry.path().extension() != ".tmp", "failed state write cleans its temporary file");
 }
+
+#endif
 
 } // namespace
 
@@ -63,7 +68,9 @@ int main() {
         {
             TorrentState ts(t, "dest/.");
             check(ts.is_done(), "find verified pieces that were absent from the saved bitmap");
+#ifndef _WIN32
             check_failed_save(ts, state);
+#endif
             check(ts.try_save(), "atomically replace state");
             const uint8_t bad = 0xff;
             check(ts.write_range(16384, &bad, 1), "damage one stored piece");
