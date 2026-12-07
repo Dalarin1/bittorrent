@@ -26,6 +26,13 @@ struct PeerHandle {
     std::chrono::steady_clock::time_point finished_at{};
 };
 
+struct PeerLimits {
+    size_t total = 64;
+    size_t outgoing = 50;
+    uint64_t download_bytes_per_second = 0;
+    uint64_t upload_bytes_per_second = 0;
+};
+
 struct Downloader {
     TorrentState &ts;
     asio::io_context &ctx;
@@ -36,7 +43,9 @@ struct Downloader {
     std::vector<std::vector<Tracker>> trackers;
     std::string active_tracker;
     uint32_t tracker_key = std::random_device{}();
+    enum class PeerSource { incoming, tracker, dht };
     struct Candidate {
+        PeerSource source;
         std::chrono::steady_clock::time_point seen;
         std::chrono::steady_clock::time_point retry{};
         unsigned failures = 0;
@@ -44,8 +53,9 @@ struct Downloader {
     std::map<Peer, Candidate, PeerComparer> peer_list;
     std::set<Peer, PeerComparer> connected_peers;
     std::list<PeerHandle> peer_handles;
-    static constexpr size_t MAX_CONNECTIONS = 64;
-    static constexpr size_t MAX_OUTGOING = 50;
+    PeerLimits peer_limits;
+    TransferRate download_rate;
+    TransferRate upload_rate;
     static constexpr size_t MAX_CANDIDATES = 1024;
     size_t active_connections = 0;
     uint16_t port = 6888;
@@ -97,9 +107,12 @@ struct Downloader {
         while (!stop_requested) {
             const auto now = std::chrono::steady_clock::now();
             if (now >= next_progress) {
+                const auto verified = ts.verified_bytes();
                 spdlog::info("Progress: {} / {} bytes verified, {} bytes received, {} peers",
-                             ts.verified_bytes(), ts.torrent.total_length,
-                             ts.received_bytes.load(), active_connections);
+                             verified, ts.torrent.total_length, ts.received_bytes.load(), conns.size());
+                spdlog::debug("Swarm: {} bytes remaining, {} peer candidates, {} pending connections",
+                              ts.torrent.total_length - verified, peer_list.size(),
+                              active_connections - conns.size());
                 next_progress = now + std::chrono::seconds(5);
             }
 
@@ -189,8 +202,8 @@ struct Downloader {
 
     /// Принять входящее соединение (handshake пира уже прочитан Listener'ом).
     void add_incoming(tcp::socket sock, Peer peer) {
-        if (stop_requested || active_connections >= MAX_CONNECTIONS ||
-            peer_handles.size() >= 2 * MAX_CONNECTIONS) {
+        if (stop_requested || active_connections >= peer_limits.total ||
+            peer_handles.size() >= 2 * peer_limits.total) {
             return; // сокет закроется деструктором
         }
         auto &handle = peer_handles.emplace_back(peer);
@@ -216,9 +229,22 @@ struct Downloader {
 
     // ───────────── реестр соединений, Have и choker ─────────────
 
-    PeerHooks make_hooks() {
+    PeerHooks make_hooks(PeerSource source = PeerSource::incoming) {
         PeerHooks h;
-        h.on_open = [this](PeerConn &c) { conns.push_back(&c); };
+        if (download_rate.bytes_per_second != 0)
+            h.download_rate = &download_rate;
+        if (upload_rate.bytes_per_second != 0)
+            h.upload_rate = &upload_rate;
+        h.on_open = [this, source](PeerConn &c) {
+            conns.push_back(&c);
+            const char *name = "incoming";
+            switch (source) {
+            case PeerSource::incoming: break;
+            case PeerSource::tracker: name = "tracker"; break;
+            case PeerSource::dht: name = "DHT"; break;
+            }
+            spdlog::debug("[{}] Peer connected via TCP, source={}", c.peer.str(), name);
+        };
         h.on_close = [this](PeerConn &c) {
             conns.erase(std::remove(conns.begin(), conns.end(), &c), conns.end());
             if (optimistic == &c)
@@ -281,8 +307,7 @@ struct Downloader {
             unchoke.insert(cand[i]);
 
         const bool opt_valid =
-            optimistic != nullptr && optimistic->peer_interested &&
-            std::find(conns.begin(), conns.end(), optimistic) != conns.end();
+            optimistic != nullptr && optimistic->peer_interested && !unchoke.contains(optimistic);
         if (!opt_valid || choke_rounds % 3 == 0) {
             std::vector<PeerConn *> rest;
             for (auto *c : cand) {
@@ -291,8 +316,10 @@ struct Downloader {
             }
             optimistic = rest.empty() ? nullptr : rest[rng() % rest.size()];
         }
-        if (optimistic)
+        if (optimistic) {
             unchoke.insert(optimistic);
+            spdlog::debug("[{}] Optimistic unchoke", optimistic->peer.str());
+        }
 
         for (auto *c : conns) {
             c->set_choking(!unchoke.count(c));
@@ -306,7 +333,7 @@ struct Downloader {
 
     void add_discovered_peers(std::vector<Peer> peers) {
         if (!stop_requested && !ts.torrent.private_torrent) {
-            add_peers(std::move(peers));
+            add_peers(std::move(peers), PeerSource::dht);
             spawn_new_peers();
         }
     }
@@ -398,7 +425,7 @@ struct Downloader {
         throw std::runtime_error(failure);
     }
 
-    void add_peers(std::vector<Peer> peers) {
+    void add_peers(std::vector<Peer> peers, PeerSource source) {
         const auto now = std::chrono::steady_clock::now();
         for (const auto &peer : peers) {
             const auto address = peer.endpoint().address();
@@ -420,7 +447,7 @@ struct Downloader {
                     break;
                 peer_list.erase(stale);
             }
-            peer_list.emplace(peer, Candidate{now});
+            peer_list.emplace(peer, Candidate{source, now});
         }
     }
 
@@ -474,13 +501,13 @@ struct Downloader {
                         if (peers.size() == MAX_CANDIDATES)
                             break;
                     }
-                    add_peers(std::move(peers));
+                    add_peers(std::move(peers), PeerSource::tracker);
                 } else {
                     const auto &peers = found->second.get_str();
                     const size_t width = ipv6 ? 18 : 6;
                     if (peers.size() % width != 0)
                         throw std::runtime_error("Invalid compact peer list");
-                    add_peers(parse_peers(peers.substr(0, MAX_CANDIDATES * width), ipv6));
+                    add_peers(parse_peers(peers.substr(0, MAX_CANDIDATES * width), ipv6), PeerSource::tracker);
                 }
             }
         }
@@ -503,7 +530,7 @@ struct Downloader {
         });
         size_t attempts = 0;
         for (auto &[peer, candidate] : peer_list) {
-            if (active_connections >= MAX_CONNECTIONS || connected_peers.size() >= MAX_OUTGOING ||
+            if (active_connections >= peer_limits.total || connected_peers.size() >= peer_limits.outgoing ||
                 attempts == 8) {
                 break;
             }
@@ -518,12 +545,12 @@ struct Downloader {
             auto &handle = peer_handles.emplace_back(peer);
             asio::co_spawn(
                 ctx,
-                [this, peer]() -> awaitable<void> {
+                [this, peer, source = candidate.source]() -> awaitable<void> {
                     // сколько ждать до следующей попытки подключения к этому пиру
                     auto delay = 30s;
                     bool useful = false;
                     try {
-                        auto pc = co_await PeerConn::connect(ctx, peer, ts, make_hooks());
+                        auto pc = co_await PeerConn::connect(ctx, peer, ts, make_hooks(source));
                         co_await pc->run();
                         useful = pc->downloaded_from_peer || pc->uploaded_to_peer;
                         if (pc->nothing_to_do) {

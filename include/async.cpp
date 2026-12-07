@@ -278,17 +278,32 @@ void PeerConn::cancel_download(uint32_t index, uint32_t begin, uint32_t length) 
 awaitable<void> PeerConn::writer() {
     auto cs = co_await asio::this_coro::cancellation_state;
     for (;;) {
-        while (out_queue.empty()) {
-            out_signal.expires_at(asio::steady_timer::time_point::max());
+        const auto now = std::chrono::steady_clock::now();
+        auto wake_at = asio::steady_timer::time_point::max();
+        TransferRate *rate = nullptr;
+        auto ready = std::find_if(out_queue.begin(), out_queue.end(), [&](const Out &item) {
+            rate = nullptr;
+            if (item.kind == Out::Kind::DownloadRequest)
+                rate = hooks.download_rate;
+            else if (item.kind == Out::Kind::UploadBlock)
+                rate = hooks.upload_rate;
+            if (!rate || rate->next <= now)
+                return true;
+            wake_at = std::min(wake_at, rate->next);
+            return false;
+        });
+        if (ready == out_queue.end()) {
+            out_signal.expires_at(wake_at);
             asio::error_code ec;
             co_await out_signal.async_wait(asio::redirect_error(asio::use_awaitable, ec));
             // ec == operation_aborted -- это и наш "проснись" (enqueue), и отмена
             // всей группы корутин; отличаем по состоянию отмены.
             if (cs.cancelled() != asio::cancellation_type::none)
                 co_return;
+            continue;
         }
-        Out o = std::move(out_queue.front());
-        out_queue.pop_front();
+        Out o = std::move(*ready);
+        out_queue.erase(ready);
         out_queue_bytes -= o.data.size();
 
         if (o.kind == Out::Kind::DownloadRequest) {
@@ -299,6 +314,8 @@ awaitable<void> PeerConn::writer() {
             request->sent = true;
             request->deadline = std::chrono::steady_clock::now() + BLOCK_REQUEST_TIMEOUT;
         }
+        if (rate)
+            rate->charge(o.length, now);
         co_await conn.send(o.data);
         last_write = std::chrono::steady_clock::now();
         if (o.kind == Out::Kind::UploadBlock) {
@@ -410,8 +427,10 @@ void PeerConn::fill_request_window() {
         next_request_offset += length;
         if (piece.received_blocks[begin / wire::BLOCK_SIZE])
             continue;
-        outstanding.push_back({begin, length,
-                               std::chrono::steady_clock::now() + BLOCK_REQUEST_TIMEOUT});
+        // Waiting for the session rate limiter is local queue time.
+        const auto deadline = hooks.download_rate ? std::chrono::steady_clock::time_point::max()
+                                                  : std::chrono::steady_clock::now() + BLOCK_REQUEST_TIMEOUT;
+        outstanding.push_back({begin, length, deadline});
         push_out({wire::request(index, begin, length), Out::Kind::DownloadRequest,
                   index, begin, length});
     }

@@ -1,7 +1,7 @@
 #include <charconv>
 #include <string_view>
 #include "session.hpp"
-#include "spdlog/sinks/basic_file_sink.h"
+#include "spdlog/sinks/rotating_file_sink.h"
 
 namespace {
 
@@ -11,14 +11,31 @@ constexpr std::string_view help =
     "  -f, --folder DIRECTORY   Download directory (default: current directory)\n"
     "      --state-dir DIR      State directory (default: current directory)\n"
     "      --listen ADDRESS:PORT Listen address (default: 0.0.0.0:6888; 0 chooses a port)\n"
+    "      --max-connections N  Total torrent peer slots (1-1024, default: 64)\n"
+    "      --max-outgoing N     Outgoing torrent peer slots (0-1024, default: 50)\n"
+    "      --download-limit N  Torrent download limit in KiB/s (0 = unlimited, default)\n"
+    "      --upload-limit N    Torrent upload limit in KiB/s (0 = unlimited, default)\n"
     "      --no-loopback        Skip outgoing loopback peer candidates\n"
     "      --no-dht             Disable DHT discovery\n"
     "      --dht-bootstrap HOST:PORT  Override DHT bootstrap (repeatable)\n"
     "      --no-seed            Exit after the download is verified\n"
     "      --reuse-files        Check existing files for reusable pieces\n"
     "      --legacy-layout      Use the old flat multi-file layout\n"
+    "      --log-file FILE      Also write logs to a rotating file\n"
+    "      --log-size-kib N     Rotate at N KiB (1-1048576, default: 10240)\n"
+    "      --log-backups N      Keep N rotated files (1-32, default: 3)\n"
     "  -d, --debug              Enable debug logs\n"
     "  -h, --help               Show this help\n";
+
+size_t parse_limit(std::string_view flag, std::string_view value, size_t minimum, size_t maximum) {
+    size_t limit = 0;
+    const auto end = value.data() + value.size();
+    const auto result = std::from_chars(value.data(), end, limit);
+    if (result.ec != std::errc{} || result.ptr != end || limit < minimum || limit > maximum)
+        throw std::runtime_error(std::string(flag) + " expects an integer from " +
+                                 std::to_string(minimum) + " to " + std::to_string(maximum));
+    return limit;
+}
 
 tcp::endpoint parse_listen(std::string_view endpoint) {
     const auto colon = endpoint.rfind(':');
@@ -39,11 +56,24 @@ tcp::endpoint parse_listen(std::string_view endpoint) {
     return {address, port};
 }
 
+void enable_file_log(const fs::path &path, size_t max_bytes, size_t backups) {
+#ifdef SPDLOG_WCHAR_FILENAMES
+    const auto filename = path.wstring();
+#else
+    const auto filename = path.string();
+#endif
+    const auto console = spdlog::default_logger();
+    auto sinks = console->sinks();
+    sinks.push_back(std::make_shared<spdlog::sinks::rotating_file_sink_mt>(filename, max_bytes, backups));
+    auto logger = std::make_shared<spdlog::logger>("", sinks.begin(), sinks.end());
+    logger->set_level(console->level());
+    logger->flush_on(spdlog::level::info);
+    spdlog::set_default_logger(std::move(logger));
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
-    // auto file_logger = spdlog::basic_logger_mt("basic_logger", "logs/basic.txt");
-    // spdlog::set_default_logger(file_logger);
     try {
         tcp::endpoint listen(tcp::v4(), 6888);
         bool seed = true;
@@ -51,7 +81,12 @@ int main(int argc, char **argv) {
         bool no_loopback = false;
         std::vector<std::string> bootstrap;
         StorageOptions storage;
+        PeerLimits peer_limits;
         fs::path torrent;
+        fs::path log_file;
+        size_t log_size_kib = 10240;
+        size_t log_backups = 3;
+        bool log_rotation_configured = false;
         auto destination = fs::current_path();
 
         for (int i = 1; i < argc; ++i) {
@@ -66,6 +101,22 @@ int main(int argc, char **argv) {
                 return 0;
             } else if (arg == "-d" || arg == "--debug") {
                 spdlog::set_level(spdlog::level::debug);
+            } else if (arg == "--max-connections") {
+                peer_limits.total = parse_limit(arg, value(), 1, 1024);
+            } else if (arg == "--max-outgoing") {
+                peer_limits.outgoing = parse_limit(arg, value(), 0, 1024);
+            } else if (arg == "--download-limit") {
+                peer_limits.download_bytes_per_second = parse_limit(arg, value(), 0, UINT32_MAX) * uint64_t{1024};
+            } else if (arg == "--upload-limit") {
+                peer_limits.upload_bytes_per_second = parse_limit(arg, value(), 0, UINT32_MAX) * uint64_t{1024};
+            } else if (arg == "--log-file") {
+                log_file = value();
+            } else if (arg == "--log-size-kib") {
+                log_size_kib = parse_limit(arg, value(), 1, 1048576);
+                log_rotation_configured = true;
+            } else if (arg == "--log-backups") {
+                log_backups = parse_limit(arg, value(), 1, 32);
+                log_rotation_configured = true;
             } else if (arg == "--no-loopback") {
                 no_loopback = true;
             } else if (arg == "--no-dht") {
@@ -104,8 +155,13 @@ int main(int argc, char **argv) {
         if (torrent.empty())
             throw std::runtime_error("--torrent is required. See --help.");
 
+        if (log_file.empty() && log_rotation_configured)
+            throw std::runtime_error("--log-size-kib and --log-backups require --log-file");
+        if (!log_file.empty())
+            enable_file_log(log_file, log_size_kib * 1024, log_backups);
+
         Torrent metadata(torrent);
-        App app(metadata, destination, storage, listen, seed, no_loopback, dht, std::move(bootstrap));
+        App app(metadata, destination, storage, listen, seed, no_loopback, dht, std::move(bootstrap), peer_limits);
         return app.run();
     } catch (const std::exception &error) {
         spdlog::error("{}", error.what());

@@ -68,5 +68,24 @@ int main() {
     ts.release_piece(1, &second_owner);
     ts.release_piece(2, &first_owner);
     CHECK(ts.reserved_piece_bytes == 0);
+    // A sparse file exercises offsets above 4 GiB without allocating 4 GiB of data.
+    constexpr uint64_t large_offset = (uint64_t{1} << 32) + 37;
+    Torrent large("good.torrent");
+    large.info.files.clear();
+    large.info.name = "данные.bin";
+    large.info.length = large_offset + data.size();
+    large.total_length = large.info.length;
+    large.info.piece_length = 1024 * 1024;
+    large.info.pieces.resize((large.total_length + large.info.piece_length - 1) /
+                                 large.info.piece_length,
+                             std::string(20, '\0'));
+    {
+        TorrentState large_state(large, fs::path(u8"сохранение"));
+        CHECK(fs::file_size(fs::path(u8"сохранение") / fs::path(u8"данные.bin")) == large.info.length);
+        CHECK(large_state.write_range(large_offset, data.data(), data.size()));
+        CHECK(large_state.read_range(large_offset, back.data(), back.size()) && back == data);
+        CHECK(large_state.read_range(37, back.data(), back.size()) &&
+              back == std::vector<uint8_t>(data.size(), 0));
+    }
     std::cout << (fails ? "FAILURES: " : "ALL OK ") << fails << "\n"; return fails;
 }

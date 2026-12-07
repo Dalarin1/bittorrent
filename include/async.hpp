@@ -34,12 +34,27 @@ struct AsyncConn {
 /// Бросает исключение на кривом формате / слишком длинном сообщении.
 awaitable<Message> read_wire_message(AsyncConn &conn, const std::string &tag);
 
+struct TransferRate {
+    uint64_t bytes_per_second = 0;
+    std::chrono::steady_clock::time_point next{};
+
+    void charge(uint32_t bytes, std::chrono::steady_clock::time_point now) {
+        if (bytes_per_second != 0) {
+            const auto time = std::chrono::ceil<std::chrono::steady_clock::duration>(
+                std::chrono::duration<double>(static_cast<double>(bytes) / bytes_per_second));
+            next = now + time;
+        }
+    }
+};
+
 struct PeerConn;
 
 /// Колбэки, через которые соединение сообщает рою (Downloader) о событиях.
 /// Так PeerConn не знает про рой, а рой знает про все свои соединения:
 /// он рассылает Have и решает, кого unchoke'ить.
 struct PeerHooks {
+    TransferRate *download_rate = nullptr;
+    TransferRate *upload_rate = nullptr;
     std::function<void(PeerConn &)> on_open;      // handshake прошёл
     std::function<void(PeerConn &)> on_close;     // соединение закрылось (после on_open)
     std::function<void(PeerConn &)> on_interest;  // peer_interested изменился

@@ -45,7 +45,7 @@ if(BUILD_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
         target_link_libraries(${target} PRIVATE client_core)
     endforeach()
 
-    foreach(scenario IN ITEMS dht trackers selection no_loopback)
+    foreach(scenario IN ITEMS dht trackers selection no_loopback peer_limits transfer_limits log_rotation unchoke_policy)
         add_test(NAME bittorrent.p2.${scenario}
             COMMAND "${CMAKE_COMMAND}" -E env "SHITTER_BIN=$<TARGET_FILE:main>"
                 "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/test_p2.py" "${scenario}")
