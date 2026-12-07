@@ -250,8 +250,14 @@ Torrent::Torrent(fs::path filename) {
     std::ifstream file(filename, std::ios::binary);
     if (!file)
         throw std::runtime_error("Cannot open torrent file: " + filename.string());
+    load(file);
+}
+
+Torrent::Torrent(std::istream &input) { load(input); }
+
+void Torrent::load(std::istream &input) {
     std::string raw_info;
-    const auto data = read_bencode(file, &raw_info);
+    const auto data = read_bencode(input, &raw_info);
     const auto &dict = dictionary(data, "root");
     const auto &metadata = dictionary(required(dict, "info"), "info");
 

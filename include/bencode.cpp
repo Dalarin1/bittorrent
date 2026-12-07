@@ -22,6 +22,12 @@ class Decoder {
         return result;
     }
 
+    BencodeVal parse_prefix(std::string_view &remaining) {
+        auto result = value(0);
+        remaining.remove_prefix(pos);
+        return result;
+    }
+
     std::string_view info_bytes;
 
   private:
@@ -124,6 +130,10 @@ class Decoder {
 };
 
 } // namespace
+
+BencodeVal read_bencode_prefix(std::string_view &input) {
+    return Decoder(input).parse_prefix(input);
+}
 
 BencodeVal read_bencode(std::istream &file, std::string *raw_info) {
     std::string input;

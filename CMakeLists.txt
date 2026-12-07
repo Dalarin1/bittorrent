@@ -28,6 +28,7 @@ endif()
 add_library(client_core STATIC
     include/async.cpp
     include/bencode.cpp
+    include/magnet.cpp
     include/dht_client.cpp
     include/protocol.cpp
     include/peer_encryption.cpp
@@ -93,6 +94,11 @@ if(BUILD_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
                 "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/test_p2.py" "${scenario}")
         set_tests_properties(bittorrent.p2.${scenario} PROPERTIES TIMEOUT 35)
     endforeach()
+
+    add_test(NAME bittorrent.magnet
+        COMMAND "${CMAKE_COMMAND}" -E env "SHITTER_BIN=$<TARGET_FILE:main>"
+            "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/test_magnet.py")
+    set_tests_properties(bittorrent.magnet PROPERTIES TIMEOUT 35)
 
     add_test(NAME bittorrent.integration
         COMMAND "${CMAKE_COMMAND}" -E env "SHITTER_BIN=$<TARGET_FILE:main>"

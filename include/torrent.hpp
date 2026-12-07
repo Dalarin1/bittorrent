@@ -54,6 +54,8 @@ struct Torrent {
     } info;
 
     Torrent(fs::path filename);
+    explicit Torrent(std::istream &input);
+    void load(std::istream &input);
     ~Torrent() = default;
 };
 

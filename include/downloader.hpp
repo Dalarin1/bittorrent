@@ -45,7 +45,7 @@ struct Downloader {
     std::vector<std::vector<Tracker>> trackers;
     std::string active_tracker;
     uint32_t tracker_key = std::random_device{}();
-    enum class PeerSource { incoming, tracker, dht };
+    enum class PeerSource { incoming, tracker, dht, magnet };
     struct Candidate {
         PeerSource source;
         std::chrono::steady_clock::time_point seen;
@@ -248,6 +248,7 @@ struct Downloader {
             case PeerSource::incoming: break;
             case PeerSource::tracker: name = "tracker"; break;
             case PeerSource::dht: name = "DHT"; break;
+            case PeerSource::magnet: name = "magnet"; break;
             }
             spdlog::debug("[{}] Peer connected via {}, source={}", c.peer.str(), c.conn.is_utp() ? "uTP" : "TCP", name);
         };

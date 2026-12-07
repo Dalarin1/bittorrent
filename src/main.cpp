@@ -1,13 +1,15 @@
 #include <charconv>
 #include <string_view>
 #include "session.hpp"
+#include "magnet.hpp"
 #include "spdlog/sinks/rotating_file_sink.h"
 
 namespace {
 
 constexpr std::string_view help =
-    "Usage: main --torrent FILE [options]\n"
-    "  -t, --torrent FILE       BitTorrent v1 metadata (required)\n"
+    "Usage: main (--torrent FILE | --magnet URI) [options]\n"
+    "  -t, --torrent FILE       BitTorrent v1 metadata\n"
+    "      --magnet URI         BitTorrent v1 magnet with a direct x.pe peer\n"
     "  -f, --folder DIRECTORY   Download directory (default: current directory)\n"
     "      --state-dir DIR      State directory (default: current directory)\n"
     "      --listen ADDRESS:PORT Listen address (default: 0.0.0.0:6888; 0 chooses a port)\n"
@@ -85,6 +87,7 @@ int main(int argc, char **argv) {
         StorageOptions storage;
         PeerLimits peer_limits;
         fs::path torrent;
+        std::string magnet;
         fs::path log_file;
         size_t log_size_kib = 10240;
         size_t log_backups = 3;
@@ -161,6 +164,8 @@ int main(int argc, char **argv) {
                 storage.legacy_layout = true;
             } else if (arg == "--listen") {
                 listen = parse_listen(value());
+            } else if (arg == "--magnet") {
+                magnet = value();
             } else if (arg == "-t" || arg == "--torrent") {
                 torrent = value();
             } else if (arg == "-f" || arg == "--folder") {
@@ -174,16 +179,25 @@ int main(int argc, char **argv) {
                 throw std::runtime_error("Unknown option: " + std::string(arg));
             }
         }
-        if (torrent.empty())
-            throw std::runtime_error("--torrent is required. See --help.");
+        if (torrent.empty() && magnet.empty())
+            throw std::runtime_error("--torrent is required unless --magnet is supplied. See --help.");
+        if (!torrent.empty() && !magnet.empty())
+            throw std::runtime_error("Specify exactly one of --torrent and --magnet. See --help.");
+        if (!magnet.empty() && peer_limits.transport == PeerTransport::utp)
+            throw std::runtime_error("Magnet metadata lookup currently requires TCP");
 
         if (log_file.empty() && log_rotation_configured)
             throw std::runtime_error("--log-size-kib and --log-backups require --log-file");
         if (!log_file.empty())
             enable_file_log(log_file, log_size_kib * 1024, log_backups);
 
-        Torrent metadata(torrent);
+        std::optional<MagnetMetadata> resolved;
+        if (!magnet.empty())
+            resolved.emplace(fetch_magnet(magnet, no_loopback, peer_limits.encryption));
+        Torrent metadata = resolved ? std::move(resolved->torrent) : Torrent(torrent);
         App app(metadata, destination, storage, listen, seed, no_loopback, dht, std::move(bootstrap), peer_limits);
+        if (resolved)
+            app.session->downloader.add_peers({resolved->source}, Downloader::PeerSource::magnet);
         return app.run();
     } catch (const std::exception &error) {
         spdlog::error("{}", error.what());

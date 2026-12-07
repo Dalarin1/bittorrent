@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <fstream>
 #include <string>
+#include <string_view>
 #include <map>
 #include <variant>
 #include <vector>
@@ -42,6 +43,8 @@ struct BencodeVal {
 
 // If requested, return the original encoding of the root dictionary's info value.
 BencodeVal read_bencode(std::istream &, std::string *raw_info = nullptr);
+
+BencodeVal read_bencode_prefix(std::string_view &input);
 
 std::string bencode_int(uint64_t val);
 std::string bencode_string(const std::string& str);
