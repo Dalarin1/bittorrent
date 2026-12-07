@@ -53,9 +53,25 @@ awaitable<void> AsyncConn::send(const std::string &data) {
     if (send_cipher) {
         auto ciphertext = data;
         send_cipher->apply(ciphertext.data(), ciphertext.size());
-        co_await asio::async_write(sock, asio::buffer(ciphertext), asio::use_awaitable);
+        co_await send_raw(ciphertext);
     } else {
+        co_await send_raw(data);
+    }
+}
+
+awaitable<void> AsyncConn::send_raw(const std::string &data) {
+    if (utp)
+        co_await utp->write(data.data(), data.size());
+    else
         co_await asio::async_write(sock, asio::buffer(data), asio::use_awaitable);
+}
+
+void AsyncConn::close() noexcept {
+    if (utp) {
+        utp->close();
+    } else {
+        asio::error_code ignored;
+        sock.close(ignored);
     }
 }
 
@@ -78,7 +94,10 @@ awaitable<void> AsyncConn::recv_into(void *buf, uint64_t size) {
     }
     if (copied == size)
         co_return;
-    co_await asio::async_read(sock, asio::buffer(destination + copied, size - copied), asio::use_awaitable);
+    if (utp)
+        co_await utp->read(destination + copied, size - copied);
+    else
+        co_await asio::async_read(sock, asio::buffer(destination + copied, size - copied), asio::use_awaitable);
     if (receive_cipher)
         receive_cipher->apply(destination + copied, size - copied);
 }
@@ -87,6 +106,25 @@ awaitable<void> AsyncConn::recv_into(void *buf, uint64_t size) {
 
 awaitable<std::shared_ptr<PeerConn>> PeerConn::connect(asio::io_context &ioc, Peer p,
                                                        TorrentState &ts, PeerHooks hooks) {
+    if (hooks.utp && hooks.transport != PeerTransport::tcp) {
+        try {
+            auto c = AsyncConn::from_utp(co_await hooks.utp->connect(p.endpoint()));
+            auto result = std::make_shared<PeerConn>(p, std::move(c), ts, false, hooks);
+            if (hooks.transport == PeerTransport::utp)
+                co_return result;
+            if (co_await result->establish_handshake()) {
+                result->handshook = true;
+                co_return result;
+            }
+        } catch (const std::exception &) {
+            if (hooks.transport == PeerTransport::utp)
+                throw;
+        }
+        const auto cancellation = co_await asio::this_coro::cancellation_state;
+        if (cancellation.cancelled() != asio::cancellation_type::none)
+            throw asio::system_error(asio::error::operation_aborted);
+        spdlog::debug("[{}] uTP failed, trying TCP", p.str());
+    }
     AsyncConn c = co_await AsyncConn::connect(ioc.get_executor(), p);
     co_return std::make_shared<PeerConn>(p, std::move(c), ts, false, std::move(hooks));
 }
@@ -138,10 +176,13 @@ awaitable<bool> PeerConn::establish_handshake() {
     const auto cancellation = co_await asio::this_coro::cancellation_state;
     if (cancellation.cancelled() != asio::cancellation_type::none)
         co_return false;
-    const auto executor = conn.sock.get_executor();
-    asio::error_code ignored;
-    conn.sock.close(ignored);
-    conn = co_await AsyncConn::connect(executor, peer);
+    const auto executor = conn.executor();
+    const bool was_utp = conn.is_utp();
+    conn.close();
+    if (was_utp)
+        conn = AsyncConn::from_utp(co_await hooks.utp->connect(peer.endpoint()));
+    else
+        conn = co_await AsyncConn::connect(executor, peer);
     const auto result = co_await race::with_timeout(do_handshake(true), HANDSHAKE_TIMEOUT);
     co_return result.value_or(false);
 }
@@ -158,8 +199,7 @@ PeerConn::recv_message_timeout(std::chrono::seconds timeout) {
 void PeerConn::push_out(Out o) {
     if (out_queue.size() >= MAX_OUT_MESSAGES || o.data.size() > MAX_UPLOAD_QUEUE - out_queue_bytes) {
         spdlog::warn("[{}] Peer output queue limit exceeded", peer.str());
-        asio::error_code error;
-        conn.sock.close(error);
+        conn.close();
         return;
     }
     out_queue_bytes += o.data.size();
@@ -624,7 +664,7 @@ awaitable<void> PeerConn::run() {
     defer({ on_exit(); });
 
     {
-        if (!(co_await establish_handshake())) {
+        if (!handshook && !(co_await establish_handshake())) {
             spdlog::warn("[{}] Handshake failed or timed out", peer.str());
             co_return;
         }

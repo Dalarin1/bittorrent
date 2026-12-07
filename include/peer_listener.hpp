@@ -23,15 +23,16 @@ struct Listener {
     std::list<AsyncConn> pending; // соединения, у которых handshake ещё не получен
 
     Listener(asio::io_context &ioc, tcp::endpoint endpoint, Dispatcher d,
-             std::string hash, PeerEncryption encryption);
+             std::string hash, PeerEncryption encryption, bool enable_tcp);
     awaitable<void> run();
     void stop();
+    void accept_stream(AsyncConn conn, Peer peer);
 
   private:
     std::string info_hash;
     PeerEncryption encryption;
     awaitable<std::vector<uint8_t>> read_handshake(AsyncConn &conn);
-    awaitable<void> handle(AsyncConn &conn);
+    awaitable<void> handle(AsyncConn &conn, Peer peer);
 };
 
 #endif // INCLUDE_PEER_LISTENER_HPP_

@@ -9,9 +9,11 @@ static constexpr auto INCOMING_HANDSHAKE_TIMEOUT = 15s;
 static constexpr size_t MAX_PENDING_HANDSHAKES = 100;
 
 Listener::Listener(asio::io_context &ioc, tcp::endpoint ep, Dispatcher d,
-                   std::string hash, PeerEncryption policy)
+                   std::string hash, PeerEncryption policy, bool enable_tcp)
     : ctx(ioc), acceptor(ioc), dispatch(std::move(d)), info_hash(std::move(hash)), encryption(policy) {
     bound_port = ep.port();
+    if (!enable_tcp)
+        return;
     try {
         acceptor.open(ep.protocol());
 #ifndef _WIN32
@@ -40,14 +42,9 @@ awaitable<void> Listener::run() {
         bool failed = false;
         try {
             tcp::socket sock = co_await acceptor.async_accept(asio::use_awaitable);
-            if (!listening || pending.size() >= MAX_PENDING_HANDSHAKES)
-                continue;
-            const auto entry = pending.emplace(pending.end(), AsyncConn::from_socket(std::move(sock)));
-            asio::co_spawn(ctx, handle(*entry), [this, entry](std::exception_ptr error) {
-                pending.erase(entry);
-                if (error)
-                    spdlog::warn("Incoming handshake failed");
-            });
+            const auto peer = Peer::from_endpoint(sock.remote_endpoint());
+            sock.set_option(tcp::no_delay(true));
+            accept_stream(AsyncConn::from_socket(std::move(sock)), peer);
         } catch (const asio::system_error &e) {
             if (!listening || e.code() == asio::error::operation_aborted) {
                 co_return; // acceptor закрыт
@@ -63,12 +60,23 @@ awaitable<void> Listener::run() {
     }
 }
 
+void Listener::accept_stream(AsyncConn conn, Peer peer) {
+    if (pending.size() >= MAX_PENDING_HANDSHAKES)
+        return;
+    const auto entry = pending.emplace(pending.end(), std::move(conn));
+    asio::co_spawn(ctx, handle(*entry, peer), [this, entry](std::exception_ptr error) {
+        pending.erase(entry);
+        if (error)
+            spdlog::warn("Incoming handshake failed");
+    });
+}
+
 void Listener::stop() {
     listening = false;
     asio::error_code error;
     acceptor.close(error);
     for (auto &conn : pending)
-        conn.sock.close(error);
+        conn.close();
 }
 
 awaitable<std::vector<uint8_t>> Listener::read_handshake(AsyncConn &conn) {
@@ -86,11 +94,8 @@ awaitable<std::vector<uint8_t>> Listener::read_handshake(AsyncConn &conn) {
     co_return co_await conn.recv_exact(68);
 }
 
-awaitable<void> Listener::handle(AsyncConn &conn) {
+awaitable<void> Listener::handle(AsyncConn &conn, Peer peer) {
     try {
-        auto &sock = conn.sock;
-        Peer peer = Peer::from_endpoint(sock.remote_endpoint());
-        sock.set_option(asio::ip::tcp::no_delay(true));
 
         auto handshake = co_await race::with_timeout(read_handshake(conn), INCOMING_HANDSHAKE_TIMEOUT);
         if (!handshake) {

@@ -140,7 +140,7 @@ awaitable<void> AsyncConn::start_mse(const std::string &hash, const std::string 
     negotiation += initial;
     send_cipher->apply(negotiation.data(), negotiation.size());
     const auto request = sha1("req1" + secret) + key_token(secret, hash) + negotiation;
-    co_await asio::async_write(sock, asio::buffer(request), asio::use_awaitable);
+    co_await send_raw(request);
 
     co_await find_marker(*this, marker);
     receive_cipher = std::move(receive);

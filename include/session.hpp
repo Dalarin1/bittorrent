@@ -30,6 +30,7 @@ struct App {
     asio::steady_timer shutdown_deadline{ctx};
     asio::cancellation_signal download_cancel;
     std::optional<Listener> listener;
+    std::optional<UtpService> utp;
     std::optional<DhtClient> dht_client;
     std::vector<std::string> dht_bootstrap;
     bool stopping = false;
@@ -55,8 +56,26 @@ struct App {
                     return false;
                 session->downloader.add_incoming(std::move(socket), peer);
                 return true;
-            }, std::string(torrent.info_hash_raw.begin(), torrent.info_hash_raw.end()), peer_limits.encryption);
+            }, std::string(torrent.info_hash_raw.begin(), torrent.info_hash_raw.end()), peer_limits.encryption,
+            peer_limits.transport != PeerTransport::utp);
         downloader.port = listener->listening ? listener->bound_port : 0;
+        if (peer_limits.transport != PeerTransport::tcp) {
+            const tcp::endpoint bind(endpoint.address(), listener->listening ? listener->bound_port : endpoint.port());
+            try {
+                utp.emplace(ctx, bind, endpoint.address().is_unspecified(),
+                    [this](UtpStream stream, tcp::endpoint peer) {
+                        if (!stopping)
+                            listener->accept_stream(AsyncConn::from_utp(std::move(stream)), Peer::from_endpoint(peer));
+                    });
+                downloader.utp = &*utp;
+                downloader.port = utp->port();
+                spdlog::info("Listening for incoming uTP peers on port {}", downloader.port);
+            } catch (const std::exception &error) {
+                if (peer_limits.transport == PeerTransport::utp)
+                    throw;
+                spdlog::warn("uTP unavailable: {}", error.what());
+            }
+        }
         if (!dht_enabled || torrent.private_torrent)
             return;
         if (dht_bootstrap.empty())
@@ -70,7 +89,7 @@ struct App {
         try {
             const auto address = endpoint.address().is_v4()
                 ? endpoint.address().to_v4() : asio::ip::address_v4::any();
-            dht_client.emplace(ctx, DhtClient::Udp::endpoint(address, endpoint.port() ? 6881 : 0));
+            dht_client.emplace(ctx, DhtClient::Udp::endpoint(address, endpoint.port() && (!utp || utp->port() != 6881) ? 6881 : 0));
         } catch (const std::exception &error) {
             spdlog::warn("DHT unavailable: {}", error.what());
         }
@@ -82,6 +101,12 @@ struct App {
             if (report_failure(error))
                 request_stop();
         });
+        if (utp) {
+            asio::co_spawn(ctx, utp->run(), [this](std::exception_ptr error) {
+                if (report_failure(error))
+                    request_stop();
+            });
+        }
         if (dht_client && (session->downloader.seed_after_complete || !session->torrent_state.is_done())) {
             const auto &hash = session->torrent_state.torrent.info_hash_raw;
             asio::co_spawn(ctx, dht_client->run(std::string(hash.begin(), hash.end()),
@@ -142,6 +167,8 @@ struct App {
         stopping = true;
         session->downloader.request_stop();
         listener->stop();
+        if (utp)
+            utp->stop();
         if (dht_client)
             dht_client->stop();
 

@@ -8,6 +8,23 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(BITTORRENT_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 
+add_library(bundled_utp STATIC
+    third_party/libutp/utp_api.cpp
+    third_party/libutp/utp_callbacks.cpp
+    third_party/libutp/utp_hash.cpp
+    third_party/libutp/utp_internal.cpp
+    third_party/libutp/utp_packedsockaddr.cpp
+    third_party/libutp/utp_utils.cpp
+)
+target_include_directories(bundled_utp PUBLIC "${PROJECT_SOURCE_DIR}/third_party/libutp")
+if(WIN32)
+    target_sources(bundled_utp PRIVATE third_party/libutp/libutp_inet_ntop.cpp)
+    target_compile_definitions(bundled_utp PRIVATE WIN32 NOMINMAX _CRT_SECURE_NO_WARNINGS)
+    target_link_libraries(bundled_utp PRIVATE ws2_32)
+else()
+    target_compile_definitions(bundled_utp PRIVATE POSIX)
+endif()
+
 add_library(client_core STATIC
     include/async.cpp
     include/bencode.cpp
@@ -20,16 +37,18 @@ add_library(client_core STATIC
     include/torrent.cpp
     include/torrent_storage.cpp
     include/udp_tracker.cpp
+    include/utp_transport.cpp
 )
 target_include_directories(client_core PUBLIC "${PROJECT_SOURCE_DIR}/include")
 target_compile_definitions(client_core PUBLIC ASIO_STANDALONE)
 target_compile_features(client_core PUBLIC cxx_std_20)
-target_link_libraries(client_core PUBLIC OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
+target_link_libraries(client_core PUBLIC OpenSSL::SSL OpenSSL::Crypto Threads::Threads PRIVATE bundled_utp)
 if(MSVC)
     target_compile_options(client_core PUBLIC /utf-8 /bigobj)
 endif()
 if(WIN32)
     target_compile_definitions(client_core PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00 SPDLOG_WCHAR_FILENAMES)
+    target_compile_definitions(client_core PRIVATE WIN32)
     target_link_libraries(client_core PUBLIC ws2_32 mswsock)
 endif()
 
@@ -68,7 +87,7 @@ if(BUILD_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
         target_link_libraries(${target} PRIVATE client_core)
     endforeach()
 
-    foreach(scenario IN ITEMS dht trackers selection no_loopback peer_limits transfer_limits log_rotation unchoke_policy)
+    foreach(scenario IN ITEMS dht trackers selection no_loopback peer_limits transfer_limits log_rotation unchoke_policy utp_transport)
         add_test(NAME bittorrent.p2.${scenario}
             COMMAND "${CMAKE_COMMAND}" -E env "SHITTER_BIN=$<TARGET_FILE:main>"
                 "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/test_p2.py" "${scenario}")

@@ -15,6 +15,7 @@ constexpr std::string_view help =
     "      --max-outgoing N     Outgoing torrent peer slots (0-1024, default: 50)\n"
     "      --download-limit N  Torrent download limit in KiB/s (0 = unlimited, default)\n"
     "      --upload-limit N    Torrent upload limit in KiB/s (0 = unlimited, default)\n"
+    "      --transport MODE    tcp (default), utp, or auto (uTP then TCP)\n"
     "      --encryption MODE   disabled (default), allowed, or required\n"
     "      --no-loopback        Skip outgoing loopback peer candidates\n"
     "      --no-dht             Disable DHT discovery\n"
@@ -118,6 +119,16 @@ int main(int argc, char **argv) {
             } else if (arg == "--log-backups") {
                 log_backups = parse_limit(arg, value(), 1, 32);
                 log_rotation_configured = true;
+            } else if (arg == "--transport") {
+                const std::string_view mode = value();
+                if (mode == "tcp")
+                    peer_limits.transport = PeerTransport::tcp;
+                else if (mode == "utp")
+                    peer_limits.transport = PeerTransport::utp;
+                else if (mode == "auto")
+                    peer_limits.transport = PeerTransport::automatic;
+                else
+                    throw std::runtime_error("--transport expects tcp, utp, or auto");
             } else if (arg == "--encryption") {
                 const std::string_view mode = value();
                 if (mode == "disabled")

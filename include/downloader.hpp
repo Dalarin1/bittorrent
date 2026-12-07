@@ -28,6 +28,7 @@ struct PeerHandle {
 
 struct PeerLimits {
     PeerEncryption encryption = PeerEncryption::disabled;
+    PeerTransport transport = PeerTransport::tcp;
     size_t total = 64;
     size_t outgoing = 50;
     uint64_t download_bytes_per_second = 0;
@@ -55,6 +56,7 @@ struct Downloader {
     std::set<Peer, PeerComparer> connected_peers;
     std::list<PeerHandle> peer_handles;
     PeerLimits peer_limits;
+    UtpService *utp = nullptr;
     TransferRate download_rate;
     TransferRate upload_rate;
     static constexpr size_t MAX_CANDIDATES = 1024;
@@ -233,6 +235,8 @@ struct Downloader {
     PeerHooks make_hooks(PeerSource source = PeerSource::incoming) {
         PeerHooks h;
         h.encryption = peer_limits.encryption;
+        h.transport = peer_limits.transport;
+        h.utp = utp;
         if (download_rate.bytes_per_second != 0)
             h.download_rate = &download_rate;
         if (upload_rate.bytes_per_second != 0)
@@ -245,7 +249,7 @@ struct Downloader {
             case PeerSource::tracker: name = "tracker"; break;
             case PeerSource::dht: name = "DHT"; break;
             }
-            spdlog::debug("[{}] Peer connected via TCP, source={}", c.peer.str(), name);
+            spdlog::debug("[{}] Peer connected via {}, source={}", c.peer.str(), c.conn.is_utp() ? "uTP" : "TCP", name);
         };
         h.on_close = [this](PeerConn &c) {
             conns.erase(std::remove(conns.begin(), conns.end(), &c), conns.end());

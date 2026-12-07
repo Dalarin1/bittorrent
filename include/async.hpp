@@ -7,17 +7,25 @@
 #include "wire.hpp"
 #include "asio.hpp"
 #include "peer_encryption.hpp"
+#include "utp_transport.hpp"
 
 using tcp = asio::ip::tcp;
 using asio::awaitable;
 #undef min
 
 struct AsyncConn {
-    tcp::socket sock;
 
     static awaitable<AsyncConn> connect(asio::any_io_executor executor, Peer peer);
     awaitable<void> start_mse(const std::string &hash, const std::string &initial, PeerEncryption policy);
     awaitable<void> accept_mse(const std::string &hash, const std::vector<uint8_t> &first, PeerEncryption policy);
+    static AsyncConn from_utp(UtpStream stream) {
+        AsyncConn c(stream.executor());
+        c.utp.emplace(std::move(stream));
+        return c;
+    }
+    asio::any_io_executor executor() { return sock.get_executor(); }
+    void close() noexcept;
+    bool is_utp() const { return utp.has_value(); }
     bool encrypted() const { return send_cipher.has_value(); }
     awaitable<void> send(const std::string &data);
     awaitable<std::vector<uint8_t>> recv_exact(uint64_t n);
@@ -29,6 +37,9 @@ struct AsyncConn {
     }
 
   private:
+    tcp::socket sock;
+    std::optional<UtpStream> utp;
+    awaitable<void> send_raw(const std::string &data);
     std::optional<MseCipher> send_cipher;
     std::optional<MseCipher> receive_cipher;
     std::vector<uint8_t> buffered;
@@ -61,6 +72,8 @@ struct PeerConn;
 /// он рассылает Have и решает, кого unchoke'ить.
 struct PeerHooks {
     PeerEncryption encryption = PeerEncryption::disabled;
+    PeerTransport transport = PeerTransport::tcp;
+    UtpService *utp = nullptr;
     TransferRate *download_rate = nullptr;
     TransferRate *upload_rate = nullptr;
     std::function<void(PeerConn &)> on_open;      // handshake прошёл
@@ -117,7 +130,7 @@ struct PeerConn {
 
     PeerConn(Peer p, AsyncConn c, TorrentState &ts, bool is_incoming, PeerHooks h)
         : peer(p), conn(std::move(c)), torrent_state(ts), incoming(is_incoming),
-          hooks(std::move(h)), out_signal(conn.sock.get_executor()) {}
+          hooks(std::move(h)), out_signal(conn.executor()) {}
     PeerConn(const PeerConn &) = delete;
     PeerConn &operator=(const PeerConn &) = delete;
 

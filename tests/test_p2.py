@@ -307,6 +307,59 @@ def unchoke_policy():
         assert stop(download.process, 5) == 0
 
 
+def utp_transport():
+    for seed_transport, ipv6 in (("utp", False), ("tcp", False), ("utp", True)):
+        with ExitStack() as stack:
+            listen_args = ["--listen", "[::1]:0"] if ipv6 else []
+            tracker = Tracker()
+            if ipv6:
+                handler = tracker.srv.RequestHandlerClass
+
+                class IPv6Tracker(handler):
+                    def do_GET(self):
+                        import urllib.parse
+                        query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                        tracker.log.append({key: value[0] for key, value in query.items()})
+                        compact = b"".join(socket.inet_pton(socket.AF_INET6, host) + struct.pack(">H", port)
+                                           for host, port in tracker.peers)
+                        body = benc({"interval": 1800, "peers": b"", "peers6": compact})
+                        self.send_response(200)
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+
+                tracker.srv.RequestHandlerClass = IPv6Tracker
+            stack.callback(tracker.stop)
+            download = Download(stack, 4)
+            seed_dir = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="bittorrent-utp-seed-")))
+            destination = seed_dir / "dest"
+            destination.mkdir()
+            (destination / "blocks.bin").write_bytes(download.payload)
+            metadata = {"announce": f"http://127.0.0.1:{tracker.port}/", "info": download.info}
+            (seed_dir / "good.torrent").write_bytes(benc(metadata))
+            seed = start(str(seed_dir), ["--transport", seed_transport, "--reuse-files", "--no-dht", "--debug",
+                                         "--encryption", "required", "--max-outgoing", "0", *listen_args])
+            stack.callback(stop, seed, 5)
+            if seed_transport == "utp":
+                prefix = "Listening for incoming uTP peers on port "
+                assert wait_log(str(seed_dir), prefix), read_log(str(seed_dir))
+                port = int(re.search(prefix + r"(\d+)", read_log(str(seed_dir)))[1])
+            else:
+                port = listener_port(str(seed_dir))
+            tracker.peers = [("::1" if ipv6 else "127.0.0.1", port)]
+
+            launch(download, stack, metadata, ["--transport", "auto", "--no-dht", "--debug",
+                                               "--encryption", "required", "--no-seed", *listen_args])
+            download.tracker = tracker
+            download.verify(len(download.payload))
+            name = "uTP" if seed_transport == "utp" else "TCP"
+            log = read_log(download.directory)
+            assert f"Peer connected via {name}, source=tracker" in log, log
+            assert "Handshake OK (outgoing) MSE/PE" in log
+            assert ("uTP failed, trying TCP" in log) == (seed_transport == "tcp")
+            assert stop(seed, 5) == 0
+
+
 def udp_tracker_case(ipv6):
     with ExitStack() as stack:
         udp = udp_socket(stack, ipv6=ipv6)
@@ -447,6 +500,7 @@ def selection():
 
 
 if __name__ == "__main__":
-    tests = {"dht": dht, "trackers": trackers, "selection": selection, "no_loopback": no_loopback, "peer_limits": peer_limits, "transfer_limits": transfer_limits, "log_rotation": log_rotation, "unchoke_policy": unchoke_policy}
+    tests = {"dht": dht, "trackers": trackers, "selection": selection, "no_loopback": no_loopback, "peer_limits": peer_limits, "transfer_limits": transfer_limits, "log_rotation": log_rotation, "unchoke_policy": unchoke_policy,
+             "utp_transport": utp_transport}
     tests[sys.argv[1]]()
     print(f"{sys.argv[1]} passed")
